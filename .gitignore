@@ -1,0 +1,9 @@
+# build output
+extension/sql/
+extension/test/out/
+extension/results/
+extension/regression.*
+# local run logs
+scripts/logs/
+*.log
+.DS_Store
