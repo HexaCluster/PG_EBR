@@ -1,0 +1,136 @@
+-- OBJ-06: explicit actualization.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE TABLE emp (id int, name text);
+CREATE TABLE
+INSERT INTO emp VALUES (1, 'a');
+INSERT 0 1
+CREATE FUNCTION f(i int DEFAULT 1) RETURNS text LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN 'f ' || i; END $$;
+CREATE FUNCTION
+CREATE FUNCTION fa(i int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT i + 1; END;
+CREATE FUNCTION
+CREATE PROCEDURE p(INOUT x int) LANGUAGE plpgsql AS $$ BEGIN x := x + 1; END $$;
+CREATE PROCEDURE
+CREATE VIEW v WITH (security_barrier = true) AS SELECT id, upper(name) AS uname FROM emp WHERE id > 0;
+CREATE VIEW
+CREATE VIEW vc AS SELECT id, name FROM emp WHERE id > 0 WITH LOCAL CHECK OPTION;
+CREATE VIEW
+CREATE TYPE t AS (a int, b text);
+CREATE TYPE
+CREATE TYPE e AS ENUM ('x', 'y');
+CREATE TYPE
+CREATE DOMAIN d AS int DEFAULT 5 NOT NULL CHECK (VALUE > 0);
+CREATE DOMAIN
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+CALL ebr.actualize('function', 'f(int)');
+CALL
+CALL ebr.actualize('function', 'fa(int)');
+CALL
+CALL ebr.actualize('procedure', 'p(int)');
+CALL
+CALL ebr.actualize('view', 'v');
+CALL
+CALL ebr.actualize('view', 'vc');
+CALL
+CALL ebr.actualize('type', 't');
+CALL
+CALL ebr.actualize('type', 'e');
+CALL
+CALL ebr.actualize('type', 'd');
+CALL
+SELECT ebr_test.eq((SELECT string_agg(object_type || ' ' || object_name, ', ' ORDER BY object_type, object_name) FROM ebr.objects_ae WHERE edition_name = 'v2'),
+                   'FUNCTION f, FUNCTION fa, PROCEDURE p, TYPE d, TYPE e, TYPE t, VIEW v, VIEW vc', 'all actualized into v2');
+             eq             
+----------------------------
+ ok: all actualized into v2
+(1 row)
+
+SELECT ebr_test.eq(f(), 'f 1', 'function copy works, default kept');
+                  eq                   
+---------------------------------------
+ ok: function copy works, default kept
+(1 row)
+
+SELECT ebr_test.eq((SELECT provolatile::text FROM pg_proc WHERE oid = '"hr$v2".f(int)'::regprocedure), 's', 'volatility kept');
+         eq          
+---------------------
+ ok: volatility kept
+(1 row)
+
+SELECT ebr_test.eq(fa(1), 2, 'BEGIN ATOMIC copy works');
+             eq              
+-----------------------------
+ ok: BEGIN ATOMIC copy works
+(1 row)
+
+SELECT ebr_test.eq((SELECT uname FROM v), 'A', 'view copy works');
+         eq          
+---------------------
+ ok: view copy works
+(1 row)
+
+SELECT ebr_test.eq((SELECT reloptions::text FROM pg_class WHERE oid = '"hr$v2".v'::regclass), '{security_barrier=true}', 'view options kept');
+          eq           
+-----------------------
+ ok: view options kept
+(1 row)
+
+SELECT ebr_test.err($$INSERT INTO vc VALUES (-1, 'z')$$, '44000', 'check option kept');
+                                                    err                                                    
+-----------------------------------------------------------------------------------------------------------
+ ok: check option kept [44000] new row violates check option for view "vc" | Failing row contains (-1, z).
+(1 row)
+
+SELECT ebr_test.eq((ROW(1, 'x')::t).b, 'x', 'composite type copy');
+           eq            
+-------------------------
+ ok: composite type copy
+(1 row)
+
+SELECT ebr_test.eq('y'::e, 'y'::e, 'enum copy');
+      eq       
+---------------
+ ok: enum copy
+(1 row)
+
+SELECT ebr_test.err($$SELECT 0::d$$, '23514', 'domain check kept');
+                                         err                                          
+--------------------------------------------------------------------------------------
+ ok: domain check kept [23514] value for domain d violates check constraint "d_check"
+(1 row)
+
+SELECT ebr_test.eq((SELECT typdefault FROM pg_type WHERE oid = '"hr$v2".d'::regtype), '5', 'domain default kept');
+           eq            
+-------------------------
+ ok: domain default kept
+(1 row)
+
+-- actualizing an actual object is a no-op; unknown object errors
+CALL ebr.actualize('function', 'f(int)');
+NOTICE:  function f(int) is already actual in edition v2
+CALL
+SELECT ebr_test.err($$CALL ebr.actualize('view', 'nope')$$, '42P01', 'unknown view');
+                                        err                                         
+------------------------------------------------------------------------------------
+ ok: unknown view [42P01] view "nope" does not exist | Oracle equivalent: ORA-00942
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.actualize('widget', 'x')$$, '22023', 'unknown kind');
+                                           err                                           
+-----------------------------------------------------------------------------------------
+ ok: unknown kind [22023] unknown object kind "widget" (view, function, procedure, type)
+(1 row)
+
+RESET search_path;
+RESET

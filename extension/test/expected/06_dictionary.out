@@ -1,0 +1,56 @@
+-- DICT-01, DICT-04: dictionary views for editions.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.set_default_edition('v2');
+CALL
+SELECT edition_name, parent_edition_name, usable, is_default, edition_id, created_at IS NOT NULL AS has_created_at, retired_at FROM ebr.editions ORDER BY edition_name;
+ edition_name | parent_edition_name | usable | is_default | edition_id | has_created_at | retired_at 
+--------------+---------------------+--------+------------+------------+----------------+------------
+ ora$base     |                     | t      | f          |          1 | t              | 
+ v2           | ora$base            | t      | t          |          2 | t              | 
+(2 rows)
+
+CALL ebr.set_default_edition('ora$base');
+CALL
+SET search_path = public;
+SET
+SELECT ebr_test.eq(ebr.sys_context('USERENV', 'CURRENT_SCHEMA'), 'public', 'current schema outside editions');
+                 eq                  
+-------------------------------------
+ ok: current schema outside editions
+(1 row)
+
+CALL ebr.set_edition('v2');
+CALL
+SELECT ebr_test.eq(current_schema()::text, 'hr$v2', 'physical current schema is the layer');
+                    eq                    
+------------------------------------------
+ ok: physical current schema is the layer
+(1 row)
+
+SELECT ebr_test.eq(ebr.sys_context('USERENV', 'CURRENT_SCHEMA'), 'hr', 'CURRENT_SCHEMA reports the logical schema');
+                      eq                       
+-----------------------------------------------
+ ok: CURRENT_SCHEMA reports the logical schema
+(1 row)
+
+SELECT ebr_test.err($$SELECT ebr.sys_context('USERENV', 'NOPE')$$, '22023', 'unknown parameter');
+                                                err                                                
+---------------------------------------------------------------------------------------------------
+ ok: unknown parameter [22023] unsupported USERENV parameter "NOPE" | Oracle equivalent: ORA-02003
+(1 row)
+
+SELECT ebr_test.eq(ebr.sys_context('OTHER', 'X'), NULL::text, 'other namespaces return null');
+                eq                
+----------------------------------
+ ok: other namespaces return null
+(1 row)
+

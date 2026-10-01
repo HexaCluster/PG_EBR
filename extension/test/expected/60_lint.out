@@ -1,0 +1,32 @@
+-- R-01, R-02 mitigation: ebr.lint() finds code that bypasses editions.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+CREATE FUNCTION
+CREATE TABLE t (id int);
+CREATE TABLE
+CREATE FUNCTION ok_fn() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN f(); END $$;
+CREATE FUNCTION
+CREATE FUNCTION qualified_fn() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN hr.f() + (SELECT count(*) FROM hr.t)::int; END $$;
+CREATE FUNCTION
+CREATE FUNCTION pinned_fn() RETURNS int LANGUAGE plpgsql SET search_path = hr AS $$ BEGIN RETURN f(); END $$;
+CREATE FUNCTION
+CREATE FUNCTION public.outside() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN hr.f(); END $$;
+CREATE FUNCTION
+SELECT object, issue FROM ebr.lint() ORDER BY 1, 2;
+     object     |                                       issue                                       
+----------------+-----------------------------------------------------------------------------------
+ outside()      | names hr.f with its schema: that always resolves in the root edition layer (L-01)
+ pinned_fn()    | has its own search_path setting: it ignores the session edition (R-02)
+ pl()           | names hr.f with its schema: that always resolves in the root edition layer (L-01)
+ qualified_fn() | names hr.f with its schema: that always resolves in the root edition layer (L-01)
+(4 rows)
+

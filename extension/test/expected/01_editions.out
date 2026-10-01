@@ -1,0 +1,98 @@
+-- ED-01, ED-02, ED-03: the edition tree.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+-- ED-01 root exists from installation
+SELECT ebr_test.eq((SELECT array_agg(edition_name) FROM ebr.edition), ARRAY['ora$base'], 'root edition ora$base installed');
+                 eq                  
+-------------------------------------
+ ok: root edition ora$base installed
+(1 row)
+
+SELECT ebr_test.eq((SELECT parent_name FROM ebr.edition WHERE edition_name = 'ora$base'), NULL::text, 'root has no parent');
+           eq           
+------------------------
+ ok: root has no parent
+(1 row)
+
+-- ED-02 child of the leaf by default, explicit parent, case folding
+CALL ebr.create_edition('V2');
+CALL
+SELECT ebr_test.eq((SELECT parent_name FROM ebr.edition WHERE edition_name = 'v2'), 'ora$base', 'v2 is child of ora$base (default: the leaf)');
+                       eq                        
+-------------------------------------------------
+ ok: v2 is child of ora$base (default: the leaf)
+(1 row)
+
+CALL ebr.create_edition('v3', 'V2');
+CALL
+SELECT ebr_test.eq((SELECT parent_name FROM ebr.edition WHERE edition_name = 'v3'), 'v2', 'explicit parent, case-insensitive');
+                  eq                   
+---------------------------------------
+ ok: explicit parent, case-insensitive
+(1 row)
+
+-- ED-03 single child, duplicates, bad names, unknown parent
+SELECT ebr_test.err($$CALL ebr.create_edition('v2b', 'v2')$$, '55000', 'second child of v2 rejected');
+                                                   err                                                   
+---------------------------------------------------------------------------------------------------------
+ ok: second child of v2 rejected [55000] edition "v2" already has a child | Oracle equivalent: ORA-38807
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_edition('v3')$$, '42710', 'duplicate edition name rejected');
+                                                  err                                                   
+--------------------------------------------------------------------------------------------------------
+ ok: duplicate edition name rejected [42710] edition "v3" already exists | Oracle equivalent: ORA-00955
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_edition('V3')$$, '42710', 'duplicate is case-insensitive');
+                                                 err                                                  
+------------------------------------------------------------------------------------------------------
+ ok: duplicate is case-insensitive [42710] edition "v3" already exists | Oracle equivalent: ORA-00955
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_edition('bad name')$$, '42602', 'invalid edition name rejected');
+                                                   err                                                    
+----------------------------------------------------------------------------------------------------------
+ ok: invalid edition name rejected [42602] invalid edition name "bad name" | Oracle equivalent: ORA-00931
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_edition('1abc')$$, '42602', 'name must start with a letter or underscore');
+                                                        err                                                         
+--------------------------------------------------------------------------------------------------------------------
+ ok: name must start with a letter or underscore [42602] invalid edition name "1abc" | Oracle equivalent: ORA-00931
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_edition(repeat('x', 60))$$, '42602', 'name too long for layer schemas');
+                                                                                         err                                                                                         
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: name too long for layer schemas [42602] edition name "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" is longer than 30 characters | Oracle equivalent: ORA-00972
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_edition('v9', 'nope')$$, '42704', 'unknown parent rejected');
+                                               err                                                
+--------------------------------------------------------------------------------------------------
+ ok: unknown parent rejected [42704] edition "nope" does not exist | Oracle equivalent: ORA-38802
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_edition(NULL)$$, '22004', 'null name rejected');
+                             err                              
+--------------------------------------------------------------
+ ok: null name rejected [22004] edition name must not be null
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_edition('ora$v9')$$, '42602', 'ora$ names are reserved (R-02)', 'reserved');
+                                                            err                                                            
+---------------------------------------------------------------------------------------------------------------------------
+ ok: ora$ names are reserved (R-02) [42602] edition name "ora$v9" is reserved (ora$ prefix) | Oracle equivalent: ORA-38804
+(1 row)
+
+SELECT edition_name, parent_name, usable FROM ebr.edition ORDER BY edition_id;
+ edition_name | parent_name | usable 
+--------------+-------------+--------
+ ora$base     |             | t
+ v2           | ora$base    | t
+ v3           | v2          | t
+(3 rows)
+

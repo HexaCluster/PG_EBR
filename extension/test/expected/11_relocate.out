@@ -1,0 +1,90 @@
+-- OBJ-03: non-editioned objects created in a child edition go to the base schema.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+CREATE TABLE emp (id serial PRIMARY KEY, name text UNIQUE);
+CREATE TABLE
+SELECT ebr_test.eq((SELECT string_agg(relname || '@' || relnamespace::regnamespace::text, ',' ORDER BY relname) FROM pg_class WHERE relname LIKE 'emp%'),
+                   'emp@hr,emp_id_seq@hr,emp_name_key@hr,emp_pkey@hr', 'table with its sequence and indexes moved to hr');
+                         eq                          
+-----------------------------------------------------
+ ok: table with its sequence and indexes moved to hr
+(1 row)
+
+CREATE SEQUENCE s1;
+CREATE SEQUENCE
+CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x;
+SELECT 1
+CREATE TABLE part (id int, d date) PARTITION BY RANGE (d);
+CREATE TABLE
+CREATE TABLE part_2026 PARTITION OF part FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+CREATE TABLE
+CREATE TABLE ctas AS SELECT 1 AS x;
+SELECT 1
+CREATE INDEX emp_lower_name ON emp (lower(name));
+CREATE INDEX
+SELECT ebr_test.eq((SELECT string_agg(relname, ',' ORDER BY relname) FROM pg_class WHERE relnamespace = 'hr'::regnamespace AND relname IN ('s1', 'mv', 'part', 'part_2026', 'ctas', 'emp_lower_name')),
+                   'ctas,emp_lower_name,mv,part,part_2026,s1', 'sequence, matview, partitions, CTAS, index all in hr');
+                            eq                            
+----------------------------------------------------------
+ ok: sequence, matview, partitions, CTAS, index all in hr
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM pg_class WHERE relnamespace = '"hr$v2"'::regnamespace)::int, 0, 'nothing non-editioned left in the layer');
+                     eq                      
+---------------------------------------------
+ ok: nothing non-editioned left in the layer
+(1 row)
+
+INSERT INTO emp (name) VALUES ('a');
+INSERT 0 1
+CALL ebr.set_edition('ora$base');
+CALL
+SELECT ebr_test.eq((SELECT count(*) FROM emp)::int, 1, 'table visible and shared in the root edition');
+                        eq                        
+--------------------------------------------------
+ ok: table visible and shared in the root edition
+(1 row)
+
+CALL ebr.set_edition('v2');
+CALL
+SELECT ebr_test.err($$CREATE TABLE emp (x int)$$, '42P07', 'name clash with the base table');
+                                           err                                           
+-----------------------------------------------------------------------------------------
+ ok: name clash with the base table [42P07] relation "emp" already exists in schema "hr"
+(1 row)
+
+SELECT ebr_test.err($$CREATE STATISTICS st ON id, name FROM emp$$, '0A000', 'kinds without an Oracle equivalent refused in a child layer', 'cannot be created in edition');
+                                                        err                                                         
+--------------------------------------------------------------------------------------------------------------------
+ ok: kinds without an Oracle equivalent refused in a child layer [0A000] "hr$v2".st cannot be created in edition v2
+(1 row)
+
+SELECT ebr_test.err($$CREATE TEXT SEARCH CONFIGURATION tsc (COPY = english)$$, '0A000', 'text search configuration refused in a child layer');
+                                                    err                                                     
+------------------------------------------------------------------------------------------------------------
+ ok: text search configuration refused in a child layer [0A000] "hr$v2".tsc cannot be created in edition v2
+(1 row)
+
+-- in the root edition anything goes, as before
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE STATISTICS st ON id, name FROM emp;
+CREATE STATISTICS
+SELECT ebr_test.eq(to_regclass('hr.emp') IS NOT NULL AND EXISTS (SELECT 1 FROM pg_statistic_ext WHERE stxname = 'st' AND stxnamespace = 'hr'::regnamespace), true, 'root edition create unchanged');
+                eq                 
+-----------------------------------
+ ok: root edition create unchanged
+(1 row)
+
+RESET search_path;
+RESET
