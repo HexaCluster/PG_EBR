@@ -1,0 +1,154 @@
+-- OBJ-08: a non-editioned object may not depend on an editioned one (Oracle ORA-38818).
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE FUNCTION f() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+CREATE FUNCTION
+CREATE TYPE t AS (a int);
+CREATE TYPE
+CREATE DOMAIN d AS int;
+CREATE DOMAIN
+CREATE VIEW v AS SELECT 1 AS x;
+CREATE VIEW
+CREATE TABLE ok (id int);
+CREATE TABLE
+SELECT ebr_test.err($$CREATE TABLE bad1 (c t)$$, '42P17', 'column of an editioned type', 'depends on editioned');
+                                                         err                                                          
+----------------------------------------------------------------------------------------------------------------------
+ ok: column of an editioned type [42P17] table bad1 depends on editioned object type t | Oracle equivalent: ORA-38818
+(1 row)
+
+SELECT ebr_test.err($$CREATE TABLE bad2 (c d)$$, '42P17', 'column of an editioned domain');
+                                                          err                                                           
+------------------------------------------------------------------------------------------------------------------------
+ ok: column of an editioned domain [42P17] table bad2 depends on editioned object type d | Oracle equivalent: ORA-38818
+(1 row)
+
+SELECT ebr_test.err($$CREATE TABLE bad3 (c int DEFAULT f())$$, '42P17', 'default calling an editioned function');
+                                                                 err                                                                  
+--------------------------------------------------------------------------------------------------------------------------------------
+ ok: default calling an editioned function [42P17] table bad3 depends on editioned object function f() | Oracle equivalent: ORA-38818
+(1 row)
+
+SELECT ebr_test.err($$CREATE TABLE bad4 (c int CHECK (c > f()))$$, '42P17', 'check calling an editioned function');
+                                                                err                                                                 
+------------------------------------------------------------------------------------------------------------------------------------
+ ok: check calling an editioned function [42P17] table bad4 depends on editioned object function f() | Oracle equivalent: ORA-38818
+(1 row)
+
+SELECT ebr_test.err($$CREATE INDEX bad5 ON ok ((id + f()))$$, '42P17', 'index expression on an editioned function');
+                                                                   err                                                                    
+------------------------------------------------------------------------------------------------------------------------------------------
+ ok: index expression on an editioned function [42P17] index bad5 depends on editioned object function f() | Oracle equivalent: ORA-38818
+(1 row)
+
+SELECT ebr_test.err($$CREATE MATERIALIZED VIEW bad6 AS SELECT x FROM v$$, '42P17', 'materialized view on an editioned view');
+                                                                     err                                                                     
+---------------------------------------------------------------------------------------------------------------------------------------------
+ ok: materialized view on an editioned view [42P17] materialized view bad6 depends on editioned object view v | Oracle equivalent: ORA-38818
+(1 row)
+
+SELECT ebr_test.err($$ALTER TABLE ok ADD COLUMN c int DEFAULT f()$$, '42P17', 'ALTER TABLE adding a dependency');
+                                                             err                                                              
+------------------------------------------------------------------------------------------------------------------------------
+ ok: ALTER TABLE adding a dependency [42P17] table ok depends on editioned object function f() | Oracle equivalent: ORA-38818
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM pg_class WHERE relname LIKE 'bad%')::int, 0, 'nothing created');
+         eq          
+---------------------
+ ok: nothing created
+(1 row)
+
+-- R-17: views and SQL-standard functions of schemas without editions cannot use editioned objects
+SELECT ebr_test.err($$CREATE VIEW public.pv AS SELECT hr.f() AS x$$, '42P17', 'view in a non-editioned schema', 'depends on editioned');
+                                                            err                                                             
+----------------------------------------------------------------------------------------------------------------------------
+ ok: view in a non-editioned schema [42P17] view pv depends on editioned object function f() | Oracle equivalent: ORA-38818
+(1 row)
+
+SELECT ebr_test.err($$CREATE FUNCTION public.pa() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT hr.f(); END$$, '42P17', 'BEGIN ATOMIC function in a non-editioned schema');
+                                                                        err                                                                        
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: BEGIN ATOMIC function in a non-editioned schema [42P17] function pa() depends on editioned object function f() | Oracle equivalent: PLS-00754
+(1 row)
+
+CREATE FUNCTION public.pl() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN hr.f(); END $$;
+CREATE FUNCTION
+SELECT ebr_test.eq(public.pl(), 1, 'late-bound code may call editioned objects (Oracle: dynamic SQL is allowed)');
+                                       eq                                        
+---------------------------------------------------------------------------------
+ ok: late-bound code may call editioned objects (Oracle: dynamic SQL is allowed)
+(1 row)
+
+-- the same from a child edition (table relocated, then checked)
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+SELECT ebr_test.err($$CREATE TABLE bad7 (c int DEFAULT f())$$, '42P17', 'from a child edition too');
+                                                           err                                                           
+-------------------------------------------------------------------------------------------------------------------------
+ ok: from a child edition too [42P17] table bad7 depends on editioned object function f() | Oracle equivalent: ORA-38818
+(1 row)
+
+-- non-editioned dependencies are fine
+CREATE FUNCTION public.pf() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 2';
+CREATE FUNCTION
+CREATE TABLE good (id serial, c int DEFAULT public.pf(), r ok);
+CREATE TABLE
+SELECT ebr_test.eq(to_regclass('hr.good') IS NOT NULL, true, 'non-editioned dependencies allowed');
+                   eq                   
+----------------------------------------
+ ok: non-editioned dependencies allowed
+(1 row)
+
+-- enable_editions checks existing objects
+CREATE SCHEMA sales;
+CREATE SCHEMA
+CREATE FUNCTION sales.sf() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 3';
+CREATE FUNCTION
+CREATE TABLE sales.st (c int DEFAULT sales.sf());
+CREATE TABLE
+SELECT ebr_test.err($$CALL ebr.enable_editions('sales')$$, '42P17', 'enable refused while a table depends on an editionable object', 'st');
+                                                                                                err                                                                                                
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: enable refused while a table depends on an editionable object [42P17] cannot enable editions for schema "sales": table sales.st depends on function sales.sf() | Oracle equivalent: ORA-38819
+(1 row)
+
+-- types that are not editioned (Oracle: ENABLE EDITIONS FOR a subset of types)
+CALL ebr.enable_editions('sales', types => ARRAY['view', 'procedure', 'trigger']);
+CALL
+SELECT ebr_test.eq((SELECT editionable_types::text FROM ebr.enabled_schema WHERE schema_name = 'sales'), '{view,procedure,trigger}', 'subset recorded');
+         eq          
+---------------------
+ ok: subset recorded
+(1 row)
+
+CALL ebr.set_edition('v2', home => 'sales');
+CALL
+CREATE FUNCTION sf2() RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 4';
+CREATE FUNCTION
+SELECT ebr_test.eq(to_regprocedure('sales.sf2()') IS NOT NULL, true, 'non-editionable function relocated to the base schema');
+                            eq                             
+-----------------------------------------------------------
+ ok: non-editionable function relocated to the base schema
+(1 row)
+
+CREATE TABLE st2 (c int DEFAULT sf2());
+CREATE TABLE
+SELECT ebr_test.eq(to_regclass('sales.st2') IS NOT NULL, true, 'table may use a non-editioned function');
+                     eq                     
+--------------------------------------------
+ ok: table may use a non-editioned function
+(1 row)
+
+RESET search_path;
+RESET

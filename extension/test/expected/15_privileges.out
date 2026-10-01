@@ -1,0 +1,78 @@
+-- OBJ-07: privileges on the covered version carry over to the new version.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+GRANT USAGE ON SCHEMA hr TO regress_ebr_app;
+GRANT
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'base' $$;
+CREATE FUNCTION
+REVOKE EXECUTE ON FUNCTION f() FROM PUBLIC;
+REVOKE
+GRANT EXECUTE ON FUNCTION f() TO regress_ebr_app;
+GRANT
+CREATE TABLE emp (id int);
+CREATE TABLE
+CREATE VIEW v AS SELECT id FROM emp;
+CREATE VIEW
+GRANT SELECT ON v TO regress_ebr_app WITH GRANT OPTION;
+GRANT
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.grant_use('v2', 'regress_ebr_app');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'v2' $$;
+CREATE FUNCTION
+CREATE OR REPLACE VIEW v AS SELECT id, 1 AS extra FROM emp;
+CREATE VIEW
+SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', '"hr$v2".f()', 'EXECUTE'), true, 'EXECUTE carried over');
+            eq            
+--------------------------
+ ok: EXECUTE carried over
+(1 row)
+
+SELECT ebr_test.eq(has_function_privilege('regress_ebr_dev', '"hr$v2".f()', 'EXECUTE'), false, 'PUBLIC revoke carried over');
+               eq               
+--------------------------------
+ ok: PUBLIC revoke carried over
+(1 row)
+
+SELECT ebr_test.eq(has_table_privilege('regress_ebr_app', '"hr$v2".v', 'SELECT WITH GRANT OPTION'), true, 'SELECT with grant option carried over');
+                    eq                     
+-------------------------------------------
+ ok: SELECT with grant option carried over
+(1 row)
+
+-- replacing again in the same edition does not re-add a revoked grant
+REVOKE EXECUTE ON FUNCTION f() FROM regress_ebr_app;
+REVOKE
+CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'v2 again' $$;
+CREATE FUNCTION
+SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', '"hr$v2".f()', 'EXECUTE'), false, 'edition-local revoke respected');
+                 eq                 
+------------------------------------
+ ok: edition-local revoke respected
+(1 row)
+
+SET ROLE regress_ebr_app;
+SET
+CALL ebr.set_edition('v2');
+CALL
+SELECT ebr_test.eq((SELECT count(*) FROM v)::int, 0, 'app can read the v2 view');
+              eq              
+------------------------------
+ ok: app can read the v2 view
+(1 row)
+
+RESET ROLE;
+RESET
+RESET search_path;
+RESET

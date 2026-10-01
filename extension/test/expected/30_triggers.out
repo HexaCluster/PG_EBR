@@ -1,0 +1,278 @@
+-- TRG-01, TRG-02, TRG-03: editioned triggers on non-editioned tables (Oracle E06).
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE TABLE t06 (id int, note text);
+CREATE TABLE
+CREATE TABLE log06 (seq serial, msg text);
+CREATE TABLE
+CREATE FUNCTION t1_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO log06 (msg) VALUES ('T1 v1 row ' || NEW.id); RETURN NEW; END $$;
+CREATE FUNCTION
+-- TRG-01: native CREATE TRIGGER becomes the ora$base version
+CREATE TRIGGER t1 AFTER INSERT ON t06 FOR EACH ROW EXECUTE FUNCTION t1_fn();
+CREATE TRIGGER
+SELECT ebr_test.eq((SELECT string_agg(tgname, ',') FROM pg_trigger WHERE tgrelid = 'hr.t06'::regclass AND NOT tgisinternal), 't1$ora$base', 'physical name carries the edition');
+                  eq                   
+---------------------------------------
+ ok: physical name carries the edition
+(1 row)
+
+SELECT ebr_test.eq(pg_get_triggerdef((SELECT oid FROM pg_trigger WHERE tgname = 't1$ora$base')) LIKE '%WHEN (ebr.trigger_fires(%)) EXECUTE FUNCTION t1_fn()', true, 'dispatch condition added');
+              eq              
+------------------------------
+ ok: dispatch condition added
+(1 row)
+
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+CREATE FUNCTION t2_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO log06 (msg) VALUES ('T2 row ' || NEW.id); RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE TRIGGER t2 AFTER INSERT ON t06 FOR EACH ROW EXECUTE FUNCTION t2_fn();
+CREATE TRIGGER
+-- TRG-02: each edition fires what it sees (E06 6.1)
+CREATE FUNCTION ebr_test.fired(p_id int) RETURNS text LANGUAGE sql AS $$
+  SELECT coalesce(string_agg(msg, ' | ' ORDER BY msg), '') FROM hr.log06 WHERE msg LIKE '% row ' || p_id $$;
+CREATE FUNCTION
+CALL ebr.set_edition('ora$base');
+CALL
+INSERT INTO t06 VALUES (1, 'base');
+INSERT 0 1
+CALL ebr.set_edition('v2');
+CALL
+INSERT INTO t06 VALUES (2, 'v2');
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.fired(1), 'T1 v1 row 1', 'root session fires only T1');
+               eq               
+--------------------------------
+ ok: root session fires only T1
+(1 row)
+
+SELECT ebr_test.eq(ebr_test.fired(2), 'T1 v1 row 2 | T2 row 2', 'child session fires T1 (inherited) and T2');
+                      eq                       
+-----------------------------------------------
+ ok: child session fires T1 (inherited) and T2
+(1 row)
+
+-- TRG-03: redefine T1 in the child (E06 6.2)
+SELECT ebr_test.err($$CREATE TRIGGER t2 AFTER INSERT ON t06 FOR EACH ROW EXECUTE FUNCTION t2_fn()$$, '42710', 'duplicate trigger in the same edition', 'already exists in edition v2');
+                                                                      err                                                                      
+-----------------------------------------------------------------------------------------------------------------------------------------------
+ ok: duplicate trigger in the same edition [42710] trigger "t2" for relation "t06" already exists in edition v2 | Oracle equivalent: ORA-04081
+(1 row)
+
+CREATE OR REPLACE FUNCTION t1_fn2() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO log06 (msg) VALUES ('T1 v2 row ' || NEW.id); RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE OR REPLACE TRIGGER t1 AFTER INSERT ON t06 FOR EACH ROW EXECUTE FUNCTION t1_fn2();
+CREATE TRIGGER
+CALL ebr.set_edition('ora$base');
+CALL
+INSERT INTO t06 VALUES (3, 'base');
+INSERT 0 1
+CALL ebr.set_edition('v2');
+CALL
+INSERT INTO t06 VALUES (4, 'v2');
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.fired(3), 'T1 v1 row 3', 'root still fires T1 v1');
+             eq             
+----------------------------
+ ok: root still fires T1 v1
+(1 row)
+
+SELECT ebr_test.eq(ebr_test.fired(4), 'T1 v2 row 4 | T2 row 4', 'child fires its own T1 v2');
+              eq               
+-------------------------------
+ ok: child fires its own T1 v2
+(1 row)
+
+-- redefining only the trigger function moves the trigger into the edition (dependent rebinding)
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE FUNCTION t3_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO log06 (msg) VALUES ('T3 v1 row ' || NEW.id); RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE TRIGGER t3 AFTER INSERT ON t06 FOR EACH ROW WHEN (NEW.id > 4) EXECUTE FUNCTION t3_fn();
+CREATE TRIGGER
+CALL ebr.set_edition('v2');
+CALL
+CREATE OR REPLACE FUNCTION t3_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO log06 (msg) VALUES ('T3 v2 row ' || NEW.id); RETURN NEW; END $$;
+CREATE FUNCTION
+INSERT INTO t06 VALUES (5, 'v2');
+INSERT 0 1
+CALL ebr.set_edition('ora$base');
+CALL
+INSERT INTO t06 VALUES (6, 'base');
+INSERT 0 1
+INSERT INTO t06 VALUES (0, 'base');
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.fired(5), 'T1 v2 row 5 | T2 row 5 | T3 v2 row 5', 'child fires T3 with its own function');
+                    eq                    
+------------------------------------------
+ ok: child fires T3 with its own function
+(1 row)
+
+SELECT ebr_test.eq(ebr_test.fired(6), 'T1 v1 row 6 | T3 v1 row 6', 'root fires T3 with the root function');
+                    eq                    
+------------------------------------------
+ ok: root fires T3 with the root function
+(1 row)
+
+SELECT ebr_test.eq(ebr_test.fired(0), 'T1 v1 row 0', 'the user WHEN condition is kept');
+                 eq                  
+-------------------------------------
+ ok: the user WHEN condition is kept
+(1 row)
+
+-- drop per edition (E06 6.4)
+CALL ebr.set_edition('v2');
+CALL
+CALL ebr.drop_trigger('t1', 't06');
+CALL
+SELECT ebr_test.err($$CALL ebr.drop_trigger('t1', 't06')$$, '42704', 'already dropped in this edition', 'does not exist');
+                                                                 err                                                                  
+--------------------------------------------------------------------------------------------------------------------------------------
+ ok: already dropped in this edition [42704] trigger "t1" for table "t06" does not exist in edition v2 | Oracle equivalent: ORA-04080
+(1 row)
+
+DROP TRIGGER "t2$v2" ON t06;
+DROP TRIGGER
+INSERT INTO t06 VALUES (7, 'v2');
+INSERT 0 1
+CALL ebr.set_edition('ora$base');
+CALL
+INSERT INTO t06 VALUES (8, 'base');
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.fired(7), 'T3 v2 row 7', 'child: T1 dropped, T2 dropped natively');
+                     eq                     
+--------------------------------------------
+ ok: child: T1 dropped, T2 dropped natively
+(1 row)
+
+SELECT ebr_test.eq(ebr_test.fired(8), 'T1 v1 row 8 | T3 v1 row 8', 'root unchanged');
+         eq         
+--------------------
+ ok: root unchanged
+(1 row)
+
+CALL ebr.set_edition('v2');
+CALL
+SELECT ebr_test.err($$DROP TRIGGER "t1$ora$base" ON t06$$, '55000', 'native drop of another edition''s version refused', 'belongs to edition ora$base');
+                                                                         err                                                                          
+------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: native drop of another edition's version refused [55000] cannot drop trigger version t1$ora$base from edition v2: it belongs to edition ora$base
+(1 row)
+
+SELECT ebr_test.err($$ALTER TRIGGER "t3$v2" ON t06 RENAME TO x$$, '0A000', 'renaming a trigger version refused');
+                                          err                                           
+----------------------------------------------------------------------------------------
+ ok: renaming a trigger version refused [0A000] trigger version t3$v2 cannot be renamed
+(1 row)
+
+-- ALTER TRIGGER ... DISABLE / ENABLE acts on the version of the current edition only (E06 6.3)
+CALL ebr.set_trigger_enabled('t3', 't06', false);
+CALL
+SELECT ebr_test.eq((SELECT string_agg(edition_name || '=' || status, ',' ORDER BY edition_name) FROM ebr.triggers_ae WHERE trigger_name = 't3'), 'ora$base=ENABLED,v2=DISABLED', 'disabled in v2 only');
+           eq            
+-------------------------
+ ok: disabled in v2 only
+(1 row)
+
+CALL ebr.set_trigger_enabled('t3', 't06', true);
+CALL
+SELECT ebr_test.err($$CALL ebr.set_trigger_enabled('t1', 't06', false)$$, '42704', 'dropped in this edition');
+                                                             err                                                              
+------------------------------------------------------------------------------------------------------------------------------
+ ok: dropped in this edition [42704] trigger "t1" for table "t06" does not exist in edition v2 | Oracle equivalent: ORA-04080
+(1 row)
+
+-- statement-level and TRUNCATE triggers are editioned as well
+CREATE FUNCTION stmt_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO log06 (msg) VALUES ('STMT ' || TG_OP || ' row -1'); RETURN NULL; END $$;
+CREATE FUNCTION
+CREATE TRIGGER s1 AFTER INSERT OR TRUNCATE ON t06 FOR EACH STATEMENT EXECUTE FUNCTION stmt_fn();
+CREATE TRIGGER
+INSERT INTO t06 VALUES (9, 'v2');
+INSERT 0 1
+CALL ebr.set_edition('ora$base');
+CALL
+INSERT INTO t06 VALUES (10, 'base');
+INSERT 0 1
+SELECT ebr_test.eq((SELECT count(*) FROM log06 WHERE msg = 'STMT INSERT row -1')::int, 1, 'statement trigger fired only for the v2 insert');
+                         eq                         
+----------------------------------------------------
+ ok: statement trigger fired only for the v2 insert
+(1 row)
+
+-- dictionary
+SELECT table_name, trigger_name, edition_name, crossedition, status FROM ebr.triggers_ae ORDER BY trigger_name, edition_name;
+ table_name | trigger_name | edition_name | crossedition |    status    
+------------+--------------+--------------+--------------+--------------
+ t06        | s1           | v2           | NO           | ENABLED
+ t06        | t1           | ora$base     | NO           | ENABLED
+ t06        | t1           | v2           | NO           | NON-EXISTENT
+ t06        | t3           | ora$base     | NO           | ENABLED
+ t06        | t3           | v2           | NO           | ENABLED
+(5 rows)
+
+SELECT ebr_test.eq((SELECT string_agg(object_name || ':' || object_type || '@' || edition_name, ', ' ORDER BY object_name, edition_name) FROM ebr.objects_ae WHERE object_type IN ('TRIGGER', 'NON-EXISTENT')),
+                   's1:TRIGGER@v2, t1:TRIGGER@ora$base, t1:NON-EXISTENT@v2, t3:TRIGGER@ora$base, t3:TRIGGER@v2', 'objects_ae lists trigger versions and drops');
+                       eq                        
+-------------------------------------------------
+ ok: objects_ae lists trigger versions and drops
+(1 row)
+
+-- triggers that existed before enable_editions become root versions
+CREATE SCHEMA sales;
+CREATE SCHEMA
+CREATE TABLE sales.orders (id int);
+CREATE TABLE
+CREATE FUNCTION sales.o_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE TRIGGER o_trg BEFORE INSERT ON sales.orders FOR EACH ROW EXECUTE FUNCTION sales.o_fn();
+CREATE TRIGGER
+CALL ebr.enable_editions('sales');
+CALL
+SELECT ebr_test.eq((SELECT string_agg(tgname, ',') FROM pg_trigger WHERE tgrelid = 'sales.orders'::regclass), 'o_trg$ora$base', 'existing trigger converted to a root version');
+                        eq                        
+--------------------------------------------------
+ ok: existing trigger converted to a root version
+(1 row)
+
+-- dropping an edition removes its trigger versions; dropping a table removes its registry rows
+CALL ebr.drop_edition('v2', cascade => true);
+NOTICE:  drop cascades to 4 other objects
+CALL
+SELECT ebr_test.eq((SELECT string_agg(tgname, ',' ORDER BY tgname) FROM pg_trigger WHERE tgrelid = 'hr.t06'::regclass), 't1$ora$base,t3$ora$base', 'v2 trigger versions gone');
+              eq              
+------------------------------
+ ok: v2 trigger versions gone
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.trigger_version WHERE edition_name = 'v2')::int, 0, 'v2 registry rows gone');
+            eq             
+---------------------------
+ ok: v2 registry rows gone
+(1 row)
+
+DROP TABLE t06;
+DROP TABLE
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.trigger_version WHERE table_name = 't06')::int, 0, 'table drop cleans the registry');
+                 eq                 
+------------------------------------
+ ok: table drop cleans the registry
+(1 row)
+
+RESET search_path;
+RESET

@@ -1,0 +1,187 @@
+-- EV-01, EV-02: editioning views (Oracle E08).
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr; CREATE SCHEMA other;
+CREATE SCHEMA
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE TABLE emp_ (id int PRIMARY KEY, first_name text, last_name text, phone text);
+CREATE TABLE
+CREATE TABLE other.t (id int);
+CREATE TABLE
+CALL ebr.create_editioning_view($$CREATE VIEW emp AS SELECT id, first_name AS fname, phone FROM emp_$$);
+CALL
+SELECT owner, view_name, table_name, edition_name, read_only FROM ebr.editioning_views_ae ORDER BY edition_name;
+ owner | view_name | table_name | edition_name | read_only 
+-------+-----------+------------+--------------+-----------
+ hr    | emp       | emp_       | ora$base     | f
+(1 row)
+
+-- DML through it works (auto-updatable projection)
+INSERT INTO emp VALUES (1, 'Steven', '515.123.4567');
+INSERT 0 1
+UPDATE emp SET phone = '515.000.0000' WHERE id = 1;
+UPDATE 1
+SELECT ebr_test.eq((SELECT first_name || ' ' || phone FROM emp_ WHERE id = 1), 'Steven 515.000.0000', 'DML through the editioning view reaches the table');
+                          eq                           
+-------------------------------------------------------
+ ok: DML through the editioning view reaches the table
+(1 row)
+
+-- restrictions (E08 table of rejected forms)
+SELECT ebr_test.err($$CALL ebr.create_editioning_view('CREATE VIEW e2 AS SELECT id, upper(first_name) AS f FROM emp_')$$, '42P17', 'expression refused', 'only refer to base table columns');
+                                                              err                                                               
+--------------------------------------------------------------------------------------------------------------------------------
+ ok: expression refused [42P17] editioning view e2: columns may only refer to base table columns | Oracle equivalent: ORA-42307
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_editioning_view('CREATE VIEW e3 AS SELECT id FROM emp_ WHERE id > 0')$$, '42P17', 'WHERE refused', 'projection');
+                                                                                           err                                                                                           
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: WHERE refused [42P17] editioning view e3 must be a plain projection of its table (no WHERE, DISTINCT, JOIN, grouping, set operation or CHECK OPTION) | Oracle equivalent: ORA-03048
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_editioning_view('CREATE VIEW e4 AS SELECT DISTINCT id FROM emp_')$$, '42P17', 'DISTINCT refused');
+                                                                                            err                                                                                             
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: DISTINCT refused [42P17] editioning view e4 must be a plain projection of its table (no WHERE, DISTINCT, JOIN, grouping, set operation or CHECK OPTION) | Oracle equivalent: ORA-03048
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_editioning_view('CREATE VIEW e5 AS SELECT e.id FROM emp_ e JOIN emp_ f ON f.id = e.id')$$, '42P17', 'join refused');
+                                                                                          err                                                                                           
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: join refused [42P17] editioning view e5 must be a plain projection of its table (no WHERE, DISTINCT, JOIN, grouping, set operation or CHECK OPTION) | Oracle equivalent: ORA-03048
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_editioning_view('CREATE VIEW e6 AS SELECT id, id AS id2 FROM emp_')$$, '42P17', 'same column twice refused', 'duplicate column');
+                                                         err                                                         
+---------------------------------------------------------------------------------------------------------------------
+ ok: same column twice refused [42P17] editioning view e6: duplicate column reference | Oracle equivalent: ORA-42303
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_editioning_view('CREATE VIEW e7 AS SELECT id FROM emp')$$, '42P17', 'editioning view over a view refused', 'must be a table');
+                                                          err                                                           
+------------------------------------------------------------------------------------------------------------------------
+ ok: editioning view over a view refused [42P17] editioning view e7: emp must be a table | Oracle equivalent: ORA-01702
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_editioning_view('CREATE VIEW e8 AS SELECT id FROM other.t')$$, '42P17', 'table of another schema refused', 'same schema');
+                                                                        err                                                                        
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: table of another schema refused [42P17] editioning view e8: base table and view must belong to the same schema | Oracle equivalent: ORA-42304
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_editioning_view('CREATE VIEW e9 AS SELECT id FROM emp_ WITH CHECK OPTION')$$, '42P17', 'check option refused');
+                                                                                              err                                                                                               
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: check option refused [42P17] editioning view e9 must be a plain projection of its table (no WHERE, DISTINCT, JOIN, grouping, set operation or CHECK OPTION) | Oracle equivalent: ORA-03048
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_editioning_view('CREATE VIEW emp2 AS SELECT id FROM emp_')$$, '42P17', 'second editioning view on the table in the same edition', 'already defined on this table');
+                                                                                       err                                                                                        
+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: second editioning view on the table in the same edition [42P17] an editioning view (emp) is already defined on this table in edition ora$base | Oracle equivalent: ORA-42300
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_editioning_view('CREATE VIEW other.ov AS SELECT id FROM other.t')$$, '42P17', 'schema without editions refused', 'not enabled for editions');
+                                                                   err                                                                   
+-----------------------------------------------------------------------------------------------------------------------------------------
+ ok: schema without editions refused [42P17] editioning view other.ov: schema is not enabled for editions | Oracle equivalent: ORA-42314
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_editioning_view('CREATE TABLE x (i int)')$$, '22023', 'not a view statement');
+                                                 err                                                  
+------------------------------------------------------------------------------------------------------
+ ok: not a view statement [22023] create_editioning_view expects a CREATE [OR REPLACE] VIEW statement
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM pg_class WHERE relname ~ '^e[0-9]$|^emp2$')::int, 0, 'nothing left behind by refused statements');
+                      eq                       
+-----------------------------------------------
+ ok: nothing left behind by refused statements
+(1 row)
+
+-- INSTEAD OF triggers are not allowed on an editioning view (ORA-25001)
+CREATE FUNCTION io() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE FUNCTION
+SELECT ebr_test.err($$CREATE TRIGGER io_t INSTEAD OF INSERT ON emp FOR EACH ROW EXECUTE FUNCTION io()$$, '42809', 'INSTEAD OF on an editioning view refused', 'editioning view');
+                                                                       err                                                                       
+-------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: INSTEAD OF on an editioning view refused [42809] INSTEAD OF triggers cannot be created on an editioning view | Oracle equivalent: ORA-25001
+(1 row)
+
+-- per-edition shape: redefine in a child edition
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+ALTER TABLE emp_ ADD COLUMN cc text;
+ALTER TABLE
+CALL ebr.create_editioning_view($$CREATE OR REPLACE VIEW emp AS SELECT id, first_name AS fname, last_name, cc FROM emp_$$);
+CALL
+SELECT ebr_test.eq((SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = to_regclass('emp') AND attnum > 0), 'id,fname,last_name,cc', 'child shape');
+       eq        
+-----------------
+ ok: child shape
+(1 row)
+
+CALL ebr.set_edition('ora$base');
+CALL
+SELECT ebr_test.eq((SELECT string_agg(attname, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = to_regclass('emp') AND attnum > 0), 'id,fname,phone', 'root shape unchanged');
+            eq            
+--------------------------
+ ok: root shape unchanged
+(1 row)
+
+SELECT owner, view_name, table_name, edition_name, read_only FROM ebr.editioning_views_ae ORDER BY edition_name;
+ owner | view_name | table_name | edition_name | read_only 
+-------+-----------+------------+--------------+-----------
+ hr    | emp       | emp_       | ora$base     | f
+ hr    | emp       | emp_       | v2           | f
+(2 rows)
+
+-- read only, per edition (E08: ALTER VIEW ... READ ONLY, ORA-42399)
+CALL ebr.set_edition('v2');
+CALL
+CALL ebr.set_editioning_view_read_only('emp', true);
+CALL
+SELECT ebr_test.err($$INSERT INTO emp (id) VALUES (2)$$, '42809', 'DML refused on a read-only editioning view', 'read-only');
+                                                                          err                                                                          
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: DML refused on a read-only editioning view [42809] cannot perform a DML operation on read-only editioning view emp | Oracle equivalent: ORA-42399
+(1 row)
+
+CALL ebr.set_edition('ora$base');
+CALL
+INSERT INTO emp (id) VALUES (3);
+INSERT 0 1
+SELECT ebr_test.eq((SELECT count(*) FROM emp_)::int, 2, 'root edition still writable');
+               eq                
+---------------------------------
+ ok: root edition still writable
+(1 row)
+
+CREATE VIEW plain AS SELECT id FROM emp_;
+CREATE VIEW
+SELECT ebr_test.err($$CALL ebr.set_editioning_view_read_only('plain', true)$$, '42809', 'read only only for editioning views', 'only permitted on editioning views');
+                                                                  err                                                                  
+---------------------------------------------------------------------------------------------------------------------------------------
+ ok: read only only for editioning views [42809] plain: read only is only permitted on editioning views | Oracle equivalent: ORA-42310
+(1 row)
+
+-- replacing an editioning view with an ordinary view is allowed (E08) and unregisters it
+CREATE OR REPLACE VIEW emp AS SELECT id, first_name AS fname, phone FROM emp_;
+CREATE VIEW
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.editioning_views_ae WHERE edition_name = 'ora$base')::int, 0, 'no longer an editioning view');
+                eq                
+----------------------------------
+ ok: no longer an editioning view
+(1 row)
+
+RESET search_path;
+RESET

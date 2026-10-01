@@ -1,0 +1,156 @@
+-- ED-09 drop a leaf edition, ED-10 retire the root.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.create_edition('v2'); CALL ebr.create_edition('v3');
+CALL
+CALL
+SELECT ebr_test.err($$CALL ebr.drop_edition('v2')$$, '2BP01', 'edition with a child cannot be dropped');
+                                                        err                                                         
+--------------------------------------------------------------------------------------------------------------------
+ ok: edition with a child cannot be dropped [2BP01] edition "v2" has a child edition | Oracle equivalent: ORA-38810
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.drop_edition('nope')$$, '42704', 'unknown edition');
+                                           err                                            
+------------------------------------------------------------------------------------------
+ ok: unknown edition [42704] edition "nope" does not exist | Oracle equivalent: ORA-38802
+(1 row)
+
+-- a leaf with objects needs cascade
+CALL ebr.set_edition('v3');
+CALL
+CREATE VIEW v AS SELECT 1 AS x;
+CREATE VIEW
+CALL ebr.set_edition('ora$base');
+CALL
+SELECT ebr_test.err($$CALL ebr.drop_edition('v3')$$, '2BP01', 'leaf holding objects needs cascade');
+                                                  err                                                   
+--------------------------------------------------------------------------------------------------------
+ ok: leaf holding objects needs cascade [2BP01] edition "v3" has objects | Oracle equivalent: ORA-38811
+(1 row)
+
+-- markers alone do not count as objects (R-31)
+CALL ebr.create_edition('v4');
+CALL
+CALL ebr.set_edition('v4');
+CALL
+CALL ebr.drop_object('view', 'v');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CALL ebr.drop_edition('v4');
+NOTICE:  drop cascades to view "hr$v4".v
+CALL
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.edition WHERE edition_name = 'v4')::int, 0, 'edition holding only markers dropped without cascade');
+                            eq                            
+----------------------------------------------------------
+ ok: edition holding only markers dropped without cascade
+(1 row)
+
+CALL ebr.drop_edition('v3', cascade => true);
+NOTICE:  drop cascades to view "hr$v3".v
+CALL
+SELECT ebr_test.eq((SELECT count(*) FROM pg_namespace WHERE nspname = 'hr$v3')::int, 0, 'layer dropped with the edition');
+                 eq                 
+------------------------------------
+ ok: layer dropped with the edition
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.edition WHERE edition_name = 'v3')::int, 0, 'edition row removed');
+           eq            
+-------------------------
+ ok: edition row removed
+(1 row)
+
+-- default edition cannot be dropped
+CALL ebr.set_default_edition('v2');
+CALL
+SELECT ebr_test.err($$CALL ebr.drop_edition('v2')$$, '55006', 'default edition cannot be dropped (ORA-38805)', 'is the default edition');
+                                                             err                                                              
+------------------------------------------------------------------------------------------------------------------------------
+ ok: default edition cannot be dropped (ORA-38805) [55006] edition "v2" is the default edition | Oracle equivalent: ORA-38805
+(1 row)
+
+-- own session in the edition
+CALL ebr.set_default_edition('ora$base');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+SELECT ebr_test.err($$CALL ebr.drop_edition('v2')$$, '55006', 'edition in use by this session');
+                                                       err                                                        
+------------------------------------------------------------------------------------------------------------------
+ ok: edition in use by this session [55006] edition "v2" is in use by this session | Oracle equivalent: ORA-38805
+(1 row)
+
+CALL ebr.set_edition('ora$base');
+CALL
+CALL ebr.drop_edition('v2');
+CALL
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.edition)::int, 1, 'back to the root only');
+            eq             
+---------------------------
+ ok: back to the root only
+(1 row)
+
+-- root retire: needs a child, keeps the base layer, becomes unusable
+SELECT ebr_test.err($$CALL ebr.drop_edition('ora$base')$$, '55000', 'root without a child cannot be retired', 'only be retired once it has a child');
+                                                                        err                                                                        
+---------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: root without a child cannot be retired [55000] root edition "ora$base" can only be retired once it has a child | Oracle equivalent: ORA-38810
+(1 row)
+
+CREATE FUNCTION hr.f() RETURNS text LANGUAGE sql AS $$ SELECT 'base' $$;
+CREATE FUNCTION
+CALL ebr.create_edition('v2');
+CALL
+SELECT ebr_test.err($$CALL ebr.drop_edition('ora$base')$$, '55006', 'default root cannot be retired', 'is the default edition');
+                                                         err                                                         
+---------------------------------------------------------------------------------------------------------------------
+ ok: default root cannot be retired [55006] edition "ora$base" is the default edition | Oracle equivalent: ORA-38805
+(1 row)
+
+CALL ebr.set_default_edition('v2');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+CALL ebr.drop_edition('ora$base');
+CALL
+SELECT edition_name, parent_name, usable FROM ebr.edition ORDER BY edition_id;
+ edition_name | parent_name | usable 
+--------------+-------------+--------
+ ora$base     |             | f
+ v2           | ora$base    | t
+(2 rows)
+
+SELECT ebr_test.eq(f(), 'base', 'objects of the retired root stay visible to the child');
+                            eq                             
+-----------------------------------------------------------
+ ok: objects of the retired root stay visible to the child
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.set_edition('ora$base')$$, '55000', 'retired edition is unusable (ORA-38803)', 'unusable');
+                                                             err                                                             
+-----------------------------------------------------------------------------------------------------------------------------
+ ok: retired edition is unusable (ORA-38803) [55000] edition "ora$base" is unusable (retired) | Oracle equivalent: ORA-38803
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_edition('x', 'ora$base')$$, '55000', 'no child of a retired edition');
+                                                                      err                                                                      
+-----------------------------------------------------------------------------------------------------------------------------------------------
+ ok: no child of a retired edition [55000] edition "ora$base" is unusable (retired) and cannot have a new child | Oracle equivalent: ORA-38803
+(1 row)
+
+SHOW search_path;
+         search_path          
+------------------------------
+ "hr$v2", hr, "$user", public
+(1 row)
+
+RESET search_path;
+RESET

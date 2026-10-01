@@ -1,0 +1,138 @@
+-- ED-05, ED-06: switching the session edition and reading it back.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr; CREATE SCHEMA sales;
+CREATE SCHEMA
+CREATE SCHEMA
+CALL ebr.enable_editions('hr'); CALL ebr.enable_editions('sales');
+CALL
+CALL
+CALL ebr.create_edition('v2'); CALL ebr.create_edition('v3');
+CALL
+CALL
+SET search_path = "$user", public;
+SET
+SELECT ebr_test.eq(ebr.current_edition(), 'ora$base', 'no layer in path: default edition applies');
+                      eq                       
+-----------------------------------------------
+ ok: no layer in path: default edition applies
+(1 row)
+
+CALL ebr.set_edition('V3');
+CALL
+SHOW search_path;
+                             search_path                              
+----------------------------------------------------------------------
+ "hr$v3", "hr$v2", hr, "sales$v3", "sales$v2", sales, "$user", public
+(1 row)
+
+SELECT ebr_test.eq(ebr.current_edition(), 'v3', 'current edition follows set_edition');
+                   eq                    
+-----------------------------------------
+ ok: current edition follows set_edition
+(1 row)
+
+SELECT ebr_test.eq(ebr.sys_context('USERENV', 'CURRENT_EDITION_NAME'), 'V3', 'sys_context reports upper case like Oracle');
+                       eq                       
+------------------------------------------------
+ ok: sys_context reports upper case like Oracle
+(1 row)
+
+SELECT ebr_test.eq(ebr.sys_context('userenv', 'session_edition_name'), 'V3', 'session edition name');
+            eq            
+--------------------------
+ ok: session edition name
+(1 row)
+
+SELECT ebr_test.eq(ebr.sys_context('USERENV', 'CURRENT_EDITION_ID')::int, (SELECT edition_id FROM ebr.edition WHERE edition_name = 'v3'), 'edition id');
+       eq       
+----------------
+ ok: edition id
+(1 row)
+
+CALL ebr.set_edition('v2');
+CALL
+SELECT ebr_test.eq(current_setting('search_path'), '"hr$v2", hr, "sales$v2", sales, "$user", public', 'switching replaces the chain instead of stacking it');
+                           eq                            
+---------------------------------------------------------
+ ok: switching replaces the chain instead of stacking it
+(1 row)
+
+CALL ebr.set_edition('ora$base');
+CALL
+SELECT ebr_test.eq(current_setting('search_path'), 'hr, sales, "$user", public', 'root chain');
+       eq       
+----------------
+ ok: root chain
+(1 row)
+
+-- home schema first
+CALL ebr.set_edition('v3', home => 'sales');
+CALL
+SELECT ebr_test.eq(current_setting('search_path'), '"sales$v3", "sales$v2", sales, "hr$v3", "hr$v2", hr, "$user", public', 'home schema first');
+          eq           
+-----------------------
+ ok: home schema first
+(1 row)
+
+-- quoted and odd entries in the tail are kept as they are
+SET search_path = "hr$v2", "My, Schema", public;
+SET
+CALL ebr.set_edition('v3');
+CALL
+SELECT ebr_test.eq(current_setting('search_path'), '"hr$v3", "hr$v2", hr, "sales$v3", "sales$v2", sales, "My, Schema", public', 'tail with a quoted comma kept');
+                eq                 
+-----------------------------------
+ ok: tail with a quoted comma kept
+(1 row)
+
+-- the edition is derived from search_path, so a manual SET is reflected (D-003)
+SET search_path = hr$v2, hr, public;
+SET
+SELECT ebr_test.eq(ebr.current_edition(), 'v2', 'edition derived from a manual search_path');
+                      eq                       
+-----------------------------------------------
+ ok: edition derived from a manual search_path
+(1 row)
+
+-- errors
+SELECT ebr_test.err($$CALL ebr.set_edition('nope')$$, '42704', 'unknown edition');
+                                           err                                            
+------------------------------------------------------------------------------------------
+ ok: unknown edition [42704] edition "nope" does not exist | Oracle equivalent: ORA-38802
+(1 row)
+
+BEGIN;
+BEGIN
+CREATE TEMP TABLE w(i int);
+CREATE TABLE
+INSERT INTO w VALUES (1);
+INSERT 0 1
+SELECT ebr_test.err($$CALL ebr.set_edition('v2')$$, '25001', 'switch after the transaction has written');
+                                                                         err                                                                          
+------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: switch after the transaction has written [25001] cannot change the edition after the transaction has written data | Oracle equivalent: ORA-38814
+(1 row)
+
+ROLLBACK;
+ROLLBACK
+BEGIN;
+BEGIN
+CALL ebr.set_edition('v2');
+CALL
+SELECT ebr_test.eq(ebr.current_edition(), 'v2', 'switch as first action of a transaction is allowed');
+                           eq                           
+--------------------------------------------------------
+ ok: switch as first action of a transaction is allowed
+(1 row)
+
+COMMIT;
+COMMIT
+SELECT ebr_test.eq(ebr._path_entries('"a,b", c ,"d""e"'), ARRAY['"a,b"', 'c', '"d""e"'], 'path parser: quotes, commas, spaces');
+                   eq                    
+-----------------------------------------
+ ok: path parser: quotes, commas, spaces
+(1 row)
+

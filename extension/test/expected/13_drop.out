@@ -1,0 +1,215 @@
+-- OBJ-05: drops are per edition (Oracle E04: NON-EXISTENT covering objects).
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'f base' $$;
+CREATE FUNCTION
+CREATE FUNCTION f2() RETURNS text LANGUAGE sql AS $$ SELECT 'f2 base' $$;
+CREATE FUNCTION
+CREATE FUNCTION sr() RETURNS SETOF int LANGUAGE sql AS $$ SELECT 1 $$;
+CREATE FUNCTION
+CREATE VIEW v AS SELECT 1 AS x;
+CREATE VIEW
+CREATE TYPE t AS (a int);
+CREATE TYPE
+CREATE PROCEDURE p() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$;
+CREATE PROCEDURE
+CALL ebr.create_edition('v2'); CALL ebr.create_edition('v3');
+CALL
+CALL
+CALL ebr.set_edition('v2');
+CALL
+-- a native drop of an inherited object would hit the ancestor: refused
+SELECT ebr_test.err($$DROP FUNCTION f()$$, '55000', 'native drop of an inherited object refused', 'inherited from edition ora$base');
+                                                                    err                                                                    
+-------------------------------------------------------------------------------------------------------------------------------------------
+ ok: native drop of an inherited object refused [55000] cannot drop function hr.f() from edition v2: it is inherited from edition ora$base
+(1 row)
+
+SELECT ebr_test.eq(to_regprocedure('hr.f()') IS NOT NULL, true, 'root version survived the refused drop');
+                     eq                     
+--------------------------------------------
+ ok: root version survived the refused drop
+(1 row)
+
+-- drop_object makes it non-existent here and below, not above
+CALL ebr.drop_object('function', 'f()');
+CALL
+SELECT ebr_test.err($$SELECT f()$$, '42883', 'function non-existent in v2', 'function f() does not exist');
+                                                               err                                                                
+----------------------------------------------------------------------------------------------------------------------------------
+ ok: function non-existent in v2 [42883] function f() does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00904
+(1 row)
+
+CALL ebr.set_edition('v3');
+CALL
+SELECT ebr_test.err($$SELECT f()$$, '42883', 'and in v3');
+                                                      err                                                       
+----------------------------------------------------------------------------------------------------------------
+ ok: and in v3 [42883] function f() does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00904
+(1 row)
+
+CALL ebr.set_edition('ora$base');
+CALL
+SELECT ebr_test.eq(f(), 'f base', 'still there in the root');
+             eq              
+-----------------------------
+ ok: still there in the root
+(1 row)
+
+-- other kinds
+CALL ebr.set_edition('v2');
+CALL
+CALL ebr.drop_object('view', 'v');
+CALL
+SELECT ebr_test.err($$SELECT * FROM v$$, '42P01', 'view non-existent', 'relation "v" does not exist');
+                                                          err                                                           
+------------------------------------------------------------------------------------------------------------------------
+ ok: view non-existent [42P01] relation "v" does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00942
+(1 row)
+
+CALL ebr.drop_object('type', 't');
+CALL
+SELECT ebr_test.err($$SELECT NULL::t$$, '42704', 'type non-existent');
+                          err                           
+--------------------------------------------------------
+ ok: type non-existent [42704] type "t" is only a shell
+(1 row)
+
+CALL ebr.drop_object('procedure', 'p()');
+CALL
+SELECT ebr_test.err($$CALL p()$$, '42883', 'procedure non-existent');
+                                                             err                                                              
+------------------------------------------------------------------------------------------------------------------------------
+ ok: procedure non-existent [42883] procedure p() does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00904
+(1 row)
+
+CALL ebr.drop_object('function', 'sr()');
+CALL
+SELECT ebr_test.err($$SELECT * FROM sr()$$, '42883', 'set-returning function non-existent');
+                                                                    err                                                                    
+-------------------------------------------------------------------------------------------------------------------------------------------
+ ok: set-returning function non-existent [42883] function sr() does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00904
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.drop_object('function', 'f()')$$, '42883', 'dropping a non-existent object again', 'does not exist');
+                                                     err                                                     
+-------------------------------------------------------------------------------------------------------------
+ ok: dropping a non-existent object again [42883] function f() does not exist | Oracle equivalent: ORA-04043
+(1 row)
+
+SELECT ebr_test.err($$DROP FUNCTION f()$$, '42883', 'native drop of a non-existent object', 'does not exist');
+                                                         err                                                         
+---------------------------------------------------------------------------------------------------------------------
+ ok: native drop of a non-existent object [42883] function "hr$v2".f() does not exist | Oracle equivalent: ORA-04043
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.drop_object('function', 'nope()')$$, '42883', 'unknown object');
+                                           err                                            
+------------------------------------------------------------------------------------------
+ ok: unknown object [42883] function nope() does not exist | Oracle equivalent: ORA-04043
+(1 row)
+
+-- dropping an object actual in v2 that also exists in the root leaves it non-existent (E04 f04b)
+CREATE OR REPLACE FUNCTION f2() RETURNS text LANGUAGE sql AS $$ SELECT 'f2 v2' $$;
+CREATE FUNCTION
+DROP FUNCTION f2();
+DROP FUNCTION
+SELECT ebr_test.err($$SELECT f2()$$, '42883', 'actual object dropped: ancestor does not show through');
+                                                                             err                                                                             
+-------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: actual object dropped: ancestor does not show through [42883] function f2() does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00904
+(1 row)
+
+-- dropping an object that exists only here just drops it
+CREATE FUNCTION only_v2() RETURNS int LANGUAGE sql AS 'SELECT 2';
+CREATE FUNCTION
+DROP FUNCTION only_v2();
+DROP FUNCTION
+SELECT ebr_test.eq((SELECT count(*) FROM pg_proc WHERE proname = 'only_v2')::int, 0, 'no marker when nothing is covered');
+                  eq                   
+---------------------------------------
+ ok: no marker when nothing is covered
+(1 row)
+
+-- re-create after drop: the marker is lifted, unrelated markers stay
+CREATE FUNCTION unrelated() RETURNS int LANGUAGE sql AS 'SELECT 1';
+CREATE FUNCTION
+SELECT ebr_test.err($$SELECT f()$$, '42883', 'unrelated create keeps the marker');
+                                                                  err                                                                   
+----------------------------------------------------------------------------------------------------------------------------------------
+ ok: unrelated create keeps the marker [42883] function f() does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00904
+(1 row)
+
+CREATE FUNCTION f(i int) RETURNS text LANGUAGE sql AS $$ SELECT 'f(int) v2' $$;
+CREATE FUNCTION
+SELECT ebr_test.err($$SELECT f()$$, '42883', 'other signature keeps the marker');
+                                                                  err                                                                  
+---------------------------------------------------------------------------------------------------------------------------------------
+ ok: other signature keeps the marker [42883] function f() does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00904
+(1 row)
+
+CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'f re-created v2' $$;
+CREATE FUNCTION
+SELECT ebr_test.eq(f(), 'f re-created v2', 're-created after drop');
+            eq             
+---------------------------
+ ok: re-created after drop
+(1 row)
+
+CREATE VIEW v AS SELECT 2 AS x;
+CREATE VIEW
+SELECT ebr_test.eq((SELECT x FROM v), 2, 'view re-created after drop');
+               eq               
+--------------------------------
+ ok: view re-created after drop
+(1 row)
+
+CALL ebr.set_edition('v3');
+CALL
+SELECT ebr_test.eq(f(), 'f re-created v2', 'v3 inherits the re-created version');
+                   eq                   
+----------------------------------------
+ ok: v3 inherits the re-created version
+(1 row)
+
+-- the root may drop its own objects
+CALL ebr.set_edition('ora$base');
+CALL
+DROP FUNCTION sr();
+DROP FUNCTION
+SELECT ebr_test.eq(to_regprocedure('hr.sr()'), NULL, 'root drop is a plain drop');
+              eq               
+-------------------------------
+ ok: root drop is a plain drop
+(1 row)
+
+-- drops cascaded from a table are not per-edition decisions
+CREATE TABLE tab (i int);
+CREATE TABLE
+CREATE VIEW tv AS SELECT i FROM tab;
+CREATE VIEW
+CALL ebr.set_edition('v2');
+CALL
+CREATE VIEW tv AS SELECT i, 2 AS j FROM tab;
+CREATE VIEW
+CALL ebr.set_edition('ora$base');
+CALL
+DROP TABLE tab CASCADE;
+NOTICE:  drop cascades to 2 other objects
+DROP TABLE
+SELECT ebr_test.eq((SELECT count(*) FROM pg_class WHERE relname = 'tv')::int, 0, 'cascade removed the views in every edition');
+                       eq                       
+------------------------------------------------
+ ok: cascade removed the views in every edition
+(1 row)
+
+RESET search_path;
+RESET

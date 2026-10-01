@@ -1,0 +1,443 @@
+-- NFR-04: Oracle experiment E12 (classic EBR upgrade: split PHONE_NUMBER into COUNTRY_CODE and
+-- PHONE_NUMBER_WITHIN_COUNTRY while the old application keeps running), replayed step by step.
+-- Every ebr_test.eq compares with the rows Oracle Database 23ai printed for the same script.
+-- Documented differences: Oracle '' IS NULL (step 04 shows ' ' where PostgreSQL shows NULL);
+-- PL/SQL has no standalone overloading (add_employee is an overload here); step 13 needs CASCADE.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE EXTENSION dblink;
+CREATE EXTENSION
+CREATE SCHEMA ebr_app;
+CREATE SCHEMA
+CALL ebr.enable_editions('ebr_app');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+\echo === STEP 01: pre-upgrade application in ORA$BASE
+=== STEP 01: pre-upgrade application in ORA$BASE
+CREATE TABLE employees_ (employee_id int PRIMARY KEY, first_name varchar(20), last_name varchar(25), phone_number varchar(20));
+CREATE TABLE
+CALL ebr.create_editioning_view($$CREATE VIEW employees AS SELECT employee_id, first_name, last_name, phone_number FROM employees_$$);
+CALL
+INSERT INTO employees VALUES (100, 'Steven', 'King', '515.123.4567'), (101, 'Neena', 'Kochhar', '515.123.4568'),
+  (145, 'John', 'Russell', '011.44.1344.429268'), (146, 'Karen', 'Partners', '011.44.1344.467268'), (200, 'Jennifer', 'Whalen', '515.123.4444');
+INSERT 0 5
+CREATE PROCEDURE add_employee(p_id int, p_first text, p_last text, p_phone text) LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO employees (employee_id, first_name, last_name, phone_number) VALUES (p_id, p_first, p_last, p_phone); END $$;
+CREATE PROCEDURE
+CREATE FUNCTION phone_of(p_id int) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text; BEGIN SELECT phone_number INTO r FROM employees WHERE employee_id = p_id; RETURN r; END $$;
+CREATE FUNCTION
+CREATE VIEW app_directory AS SELECT employee_id, first_name || ' ' || last_name AS name, phone_number AS phone FROM employees;
+CREATE VIEW
+CREATE FUNCTION ebr_test.dir() RETURNS text LANGUAGE sql AS $$
+  SELECT string_agg(employee_id || ' ' || name || ' ' || coalesce(phone, '<null>'), ' | ' ORDER BY employee_id) FROM app_directory $$;
+CREATE FUNCTION
+SELECT ebr_test.eq(ebr_test.dir(), '100 Steven King 515.123.4567 | 101 Neena Kochhar 515.123.4568 | 145 John Russell 011.44.1344.429268 | 146 Karen Partners 011.44.1344.467268 | 200 Jennifer Whalen 515.123.4444', 'step 01 directory');
+          eq           
+-----------------------
+ ok: step 01 directory
+(1 row)
+
+SELECT ebr_test.eq(phone_of(145), '011.44.1344.429268', 'step 01 phone_of(145)');
+            eq             
+---------------------------
+ ok: step 01 phone_of(145)
+(1 row)
+
+\echo === STEP 02: create the new edition and give the application role USE on it
+=== STEP 02: create the new edition and give the application role USE on it
+CALL ebr.create_edition('post_upgrade', 'ora$base');
+CALL
+CALL ebr.grant_use('post_upgrade', 'regress_ebr_app');
+CALL
+SELECT edition_name, parent_edition_name, usable FROM ebr.editions ORDER BY edition_name;
+ edition_name | parent_edition_name | usable 
+--------------+---------------------+--------
+ ora$base     |                     | t
+ post_upgrade | ora$base            | t
+(2 rows)
+
+\echo === STEP 03: add the new columns (non-editioned; old editioning view and code unaffected)
+=== STEP 03: add the new columns (non-editioned; old editioning view and code unaffected)
+ALTER TABLE employees_ ADD COLUMN country_code varchar(5), ADD COLUMN phone_number_within_country varchar(20);
+ALTER TABLE
+CREATE FUNCTION ebr_test.raw() RETURNS text LANGUAGE sql AS $$
+  SELECT string_agg(concat_ws(' ', employee_id, phone_number, country_code, phone_number_within_country), ' | ' ORDER BY employee_id) FROM ebr_app.employees_ $$;
+CREATE FUNCTION
+SELECT ebr_test.eq(ebr_test.dir(), '100 Steven King 515.123.4567 | 101 Neena Kochhar 515.123.4568 | 145 John Russell 011.44.1344.429268 | 146 Karen Partners 011.44.1344.467268 | 200 Jennifer Whalen 515.123.4444', 'step 03 old application unaffected');
+                   eq                   
+----------------------------------------
+ ok: step 03 old application unaffected
+(1 row)
+
+SELECT object_name, object_type, edition_name, status FROM ebr.objects_ae WHERE owner = 'ebr_app' ORDER BY 1, 3;
+  object_name  | object_type | edition_name | status 
+---------------+-------------+--------------+--------
+ add_employee  | PROCEDURE   | ora$base     | VALID
+ app_directory | VIEW        | ora$base     | VALID
+ employees     | VIEW        | ora$base     | VALID
+ phone_of      | FUNCTION    | ora$base     | VALID
+(4 rows)
+
+\echo === STEP 04: in POST_UPGRADE, redefine the editioning view and the application code
+=== STEP 04: in POST_UPGRADE, redefine the editioning view and the application code
+CALL ebr.set_edition('post_upgrade');
+CALL
+CALL ebr.create_editioning_view($$CREATE OR REPLACE VIEW employees AS SELECT employee_id, first_name, last_name, country_code, phone_number_within_country FROM employees_$$);
+NOTICE:  pg_ebr: view ebr_app.app_directory is invalid in edition post_upgrade until it is redefined there: column "phone_number" does not exist
+CALL
+SELECT object_name, object_type, edition_name, status FROM ebr.objects_ae WHERE owner = 'ebr_app' AND edition_name = 'post_upgrade' ORDER BY 1;
+  object_name  | object_type | edition_name | status  
+---------------+-------------+--------------+---------
+ app_directory | VIEW        | post_upgrade | INVALID
+ employees     | VIEW        | post_upgrade | VALID
+(2 rows)
+
+CREATE PROCEDURE add_employee(p_id int, p_first text, p_last text, p_cc text, p_phone text) LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO employees (employee_id, first_name, last_name, country_code, phone_number_within_country) VALUES (p_id, p_first, p_last, p_cc, p_phone); END $$;
+CREATE PROCEDURE
+CREATE OR REPLACE FUNCTION phone_of(p_id int) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text; BEGIN SELECT country_code || ' ' || phone_number_within_country INTO r FROM employees WHERE employee_id = p_id; RETURN r; END $$;
+CREATE FUNCTION
+CREATE OR REPLACE VIEW app_directory AS SELECT employee_id, first_name || ' ' || last_name AS name, country_code || ' ' || phone_number_within_country AS phone FROM employees;
+CREATE VIEW
+SELECT object_name, object_type, edition_name, status FROM ebr.objects_ae WHERE owner = 'ebr_app' ORDER BY 1, 3, 2;
+  object_name  | object_type | edition_name | status 
+---------------+-------------+--------------+--------
+ add_employee  | PROCEDURE   | ora$base     | VALID
+ add_employee  | PROCEDURE   | post_upgrade | VALID
+ app_directory | VIEW        | ora$base     | VALID
+ app_directory | VIEW        | post_upgrade | VALID
+ employees     | VIEW        | ora$base     | VALID
+ employees     | VIEW        | post_upgrade | VALID
+ phone_of      | FUNCTION    | ora$base     | VALID
+ phone_of      | FUNCTION    | post_upgrade | VALID
+(8 rows)
+
+SELECT ebr_test.eq(ebr_test.dir(), '100 Steven King <null> | 101 Neena Kochhar <null> | 145 John Russell <null> | 146 Karen Partners <null> | 200 Jennifer Whalen <null>', 'step 04 new code, new columns still empty (Oracle prints a blank)');
+                                  eq                                   
+-----------------------------------------------------------------------
+ ok: step 04 new code, new columns still empty (Oracle prints a blank)
+(1 row)
+
+\echo === STEP 05: forward and reverse crossedition triggers (created disabled, then enabled)
+=== STEP 05: forward and reverse crossedition triggers (created disabled, then enabled)
+CREATE FUNCTION employees_fwd_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.phone_number LIKE '011.%' THEN
+    NEW.country_code := '+' || split_part(NEW.phone_number, '.', 2);
+    NEW.phone_number_within_country := substr(NEW.phone_number, length('011.' || split_part(NEW.phone_number, '.', 2) || '.') + 1);
+  ELSE
+    NEW.country_code := '+1';
+    NEW.phone_number_within_country := NEW.phone_number;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE FUNCTION
+CREATE FUNCTION employees_rev_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.country_code = '+1' THEN
+    NEW.phone_number := NEW.phone_number_within_country;
+  ELSE
+    NEW.phone_number := '011.' || ltrim(NEW.country_code, '+') || '.' || NEW.phone_number_within_country;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE FUNCTION
+CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER employees_fwd_xed BEFORE INSERT OR UPDATE ON employees_ FOR EACH ROW EXECUTE FUNCTION employees_fwd_fn()$$, disabled => true);
+CALL
+CALL ebr.create_crossedition_trigger('reverse', $$CREATE TRIGGER employees_rev_xed BEFORE INSERT OR UPDATE ON employees_ FOR EACH ROW EXECUTE FUNCTION employees_rev_fn()$$, disabled => true);
+CALL
+SELECT trigger_name, crossedition, status FROM ebr.triggers_ae ORDER BY 1;
+   trigger_name    | crossedition |  status  
+-------------------+--------------+----------
+ employees_fwd_xed | FORWARD      | DISABLED
+ employees_rev_xed | REVERSE      | DISABLED
+(2 rows)
+
+CALL ebr.set_trigger_enabled('employees_fwd_xed', 'employees_', true);
+CALL
+CALL ebr.set_trigger_enabled('employees_rev_xed', 'employees_', true);
+CALL
+SELECT trigger_name, crossedition, status FROM ebr.triggers_ae ORDER BY 1;
+   trigger_name    | crossedition | status  
+-------------------+--------------+---------
+ employees_fwd_xed | FORWARD      | ENABLED
+ employees_rev_xed | REVERSE      | ENABLED
+(2 rows)
+
+\echo === STEP 06: apply the forward trigger to the pre-existing rows
+=== STEP 06: apply the forward trigger to the pre-existing rows
+CALL ebr.apply_crossedition_trigger('employees_', 'employees_fwd_xed');
+NOTICE:  crossedition trigger employees_fwd_xed applied to 5 rows of employees_
+CALL
+SELECT ebr_test.eq(ebr_test.raw(), '100 515.123.4567 +1 515.123.4567 | 101 515.123.4568 +1 515.123.4568 | 145 011.44.1344.429268 +44 1344.429268 | 146 011.44.1344.467268 +44 1344.467268 | 200 515.123.4444 +1 515.123.4444', 'step 06 rows transformed');
+              eq              
+------------------------------
+ ok: step 06 rows transformed
+(1 row)
+
+\echo === STEP 07: both editions read the same rows through their own editioning view and code
+=== STEP 07: both editions read the same rows through their own editioning view and code
+CALL ebr.set_edition('ora$base');
+CALL
+SELECT ebr_test.eq(ebr_test.dir(), '100 Steven King 515.123.4567 | 101 Neena Kochhar 515.123.4568 | 145 John Russell 011.44.1344.429268 | 146 Karen Partners 011.44.1344.467268 | 200 Jennifer Whalen 515.123.4444', 'step 07 ORA$BASE directory');
+               eq               
+--------------------------------
+ ok: step 07 ORA$BASE directory
+(1 row)
+
+SELECT ebr_test.eq(phone_of(145), '011.44.1344.429268', 'step 07 ORA$BASE phone_of(145)');
+                 eq                 
+------------------------------------
+ ok: step 07 ORA$BASE phone_of(145)
+(1 row)
+
+CALL ebr.set_edition('post_upgrade');
+CALL
+SELECT ebr_test.eq(ebr_test.dir(), '100 Steven King +1 515.123.4567 | 101 Neena Kochhar +1 515.123.4568 | 145 John Russell +44 1344.429268 | 146 Karen Partners +44 1344.467268 | 200 Jennifer Whalen +1 515.123.4444', 'step 07 POST_UPGRADE directory');
+                 eq                 
+------------------------------------
+ ok: step 07 POST_UPGRADE directory
+(1 row)
+
+SELECT ebr_test.eq(phone_of(145), '+44 1344.429268', 'step 07 POST_UPGRADE phone_of(145)');
+                   eq                   
+----------------------------------------
+ ok: step 07 POST_UPGRADE phone_of(145)
+(1 row)
+
+\echo === STEP 08: concurrent writes: this session (ORA$BASE, old code) keeps its transaction open,
+=== STEP 08: concurrent writes: this session (ORA$BASE, old code) keeps its transaction open,
+\echo ===          a second session (dblink) in POST_UPGRADE uses the new code and commits meanwhile
+=== a second session (dblink) in POST_UPGRADE uses the new code and commits meanwhile
+CALL ebr.set_edition('ora$base');
+CALL
+BEGIN;
+BEGIN
+CALL add_employee(300, 'Olga', 'Oldapp', '011.91.80.12345678');
+CALL
+CALL add_employee(301, 'Omar', 'Oldapp', '515.555.0100');
+CALL
+SELECT dblink_connect('writer', 'dbname=' || current_database() || ' user=postgres');
+ dblink_connect 
+----------------
+ OK
+(1 row)
+
+SELECT dblink_exec('writer', $$CALL ebr.set_edition('post_upgrade')$$);
+ dblink_exec 
+-------------
+ CALL
+(1 row)
+
+SELECT * FROM dblink('writer', $$SELECT ebr.sys_context('USERENV', 'SESSION_EDITION_NAME')$$) AS s(second_session_edition text);
+ second_session_edition 
+------------------------
+ POST_UPGRADE
+(1 row)
+
+SELECT dblink_exec('writer', $$CALL add_employee(400, 'Newton', 'Isaac', '+44', '1632.960000')$$);
+ dblink_exec 
+-------------
+ CALL
+(1 row)
+
+SELECT dblink_exec('writer', $$CALL add_employee(401, 'Nora', 'Local', '+1', '650.555.0199')$$);
+ dblink_exec 
+-------------
+ CALL
+(1 row)
+
+SELECT * FROM dblink('writer', $$SELECT ebr_test.dir()$$) AS s(second_session_directory text);
+                                                                                                               second_session_directory                                                                                                                
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ 100 Steven King +1 515.123.4567 | 101 Neena Kochhar +1 515.123.4568 | 145 John Russell +44 1344.429268 | 146 Karen Partners +44 1344.467268 | 200 Jennifer Whalen +1 515.123.4444 | 400 Newton Isaac +44 1632.960000 | 401 Nora Local +1 650.555.0199
+(1 row)
+
+SELECT ebr_test.eq((SELECT * FROM dblink('writer', $$SELECT ebr_test.dir()$$) AS s(d text)),
+  '100 Steven King +1 515.123.4567 | 101 Neena Kochhar +1 515.123.4568 | 145 John Russell +44 1344.429268 | 146 Karen Partners +44 1344.467268 | 200 Jennifer Whalen +1 515.123.4444 | 400 Newton Isaac +44 1632.960000 | 401 Nora Local +1 650.555.0199',
+  'step 08c second session sees its rows, not the uncommitted ones');
+                                 eq                                  
+---------------------------------------------------------------------
+ ok: step 08c second session sees its rows, not the uncommitted ones
+(1 row)
+
+SELECT dblink_disconnect('writer');
+ dblink_disconnect 
+-------------------
+ OK
+(1 row)
+
+COMMIT;
+COMMIT
+\echo === STEP 09: raw table: old-edition rows got the new columns (forward), new-edition rows got PHONE_NUMBER (reverse)
+=== STEP 09: raw table: old-edition rows got the new columns (forward), new-edition rows got PHONE_NUMBER (reverse)
+SELECT ebr_test.eq(ebr_test.raw(), '100 515.123.4567 +1 515.123.4567 | 101 515.123.4568 +1 515.123.4568 | 145 011.44.1344.429268 +44 1344.429268 | 146 011.44.1344.467268 +44 1344.467268 | 200 515.123.4444 +1 515.123.4444 | 300 011.91.80.12345678 +91 80.12345678 | 301 515.555.0100 +1 515.555.0100 | 400 011.44.1632.960000 +44 1632.960000 | 401 650.555.0199 +1 650.555.0199', 'step 09 raw table');
+          eq           
+-----------------------
+ ok: step 09 raw table
+(1 row)
+
+\echo === STEP 10: updates from each edition reach the columns of the other edition
+=== STEP 10: updates from each edition reach the columns of the other edition
+CALL ebr.set_edition('ora$base');
+CALL
+UPDATE employees SET phone_number = '011.33.1.23456789' WHERE employee_id = 100;
+UPDATE 1
+UPDATE employees SET last_name = 'Kochhar-Updated' WHERE employee_id = 101;
+UPDATE 1
+CALL ebr.set_edition('post_upgrade');
+CALL
+UPDATE employees SET country_code = '+91', phone_number_within_country = '80.4000.1234' WHERE employee_id = 200;
+UPDATE 1
+UPDATE employees SET first_name = 'Johnny' WHERE employee_id = 145;
+UPDATE 1
+DELETE FROM employees WHERE employee_id = 301;
+DELETE 1
+SELECT ebr_test.eq(ebr_test.raw(), '100 011.33.1.23456789 +33 1.23456789 | 101 515.123.4568 +1 515.123.4568 | 145 011.44.1344.429268 +44 1344.429268 | 146 011.44.1344.467268 +44 1344.467268 | 200 011.91.80.4000.1234 +91 80.4000.1234 | 300 011.91.80.12345678 +91 80.12345678 | 400 011.44.1632.960000 +44 1632.960000 | 401 650.555.0199 +1 650.555.0199', 'step 10 raw table');
+          eq           
+-----------------------
+ ok: step 10 raw table
+(1 row)
+
+CALL ebr.set_edition('ora$base');
+CALL
+SELECT ebr_test.eq(ebr_test.dir(), '100 Steven King 011.33.1.23456789 | 101 Neena Kochhar-Updated 515.123.4568 | 145 Johnny Russell 011.44.1344.429268 | 146 Karen Partners 011.44.1344.467268 | 200 Jennifer Whalen 011.91.80.4000.1234 | 300 Olga Oldapp 011.91.80.12345678 | 400 Newton Isaac 011.44.1632.960000 | 401 Nora Local 650.555.0199', 'step 10 ORA$BASE directory');
+               eq               
+--------------------------------
+ ok: step 10 ORA$BASE directory
+(1 row)
+
+CALL ebr.set_edition('post_upgrade');
+CALL
+SELECT ebr_test.eq(ebr_test.dir(), '100 Steven King +33 1.23456789 | 101 Neena Kochhar-Updated +1 515.123.4568 | 145 Johnny Russell +44 1344.429268 | 146 Karen Partners +44 1344.467268 | 200 Jennifer Whalen +91 80.4000.1234 | 300 Olga Oldapp +91 80.12345678 | 400 Newton Isaac +44 1632.960000 | 401 Nora Local +1 650.555.0199', 'step 10 POST_UPGRADE directory');
+                 eq                 
+------------------------------------
+ ok: step 10 POST_UPGRADE directory
+(1 row)
+
+\echo === STEP 11: switch the database default edition; new sessions start in POST_UPGRADE
+=== STEP 11: switch the database default edition; new sessions start in POST_UPGRADE
+CALL ebr.set_default_edition('post_upgrade');
+CALL
+SELECT ebr.default_edition();
+ default_edition 
+-----------------
+ post_upgrade
+(1 row)
+
+SELECT dblink_connect('fresh', 'dbname=' || current_database() || ' user=postgres');
+ dblink_connect 
+----------------
+ OK
+(1 row)
+
+SELECT ebr_test.eq((SELECT * FROM dblink('fresh', $$SELECT ebr.sys_context('USERENV', 'CURRENT_EDITION_NAME')$$) AS s(e text)), 'POST_UPGRADE', 'step 11 a new session starts in POST_UPGRADE');
+                        eq                        
+--------------------------------------------------
+ ok: step 11 a new session starts in POST_UPGRADE
+(1 row)
+
+SELECT ebr_test.eq((SELECT * FROM dblink('fresh', $$SELECT phone_of(146)$$) AS s(p text)), '+44 1344.467268', 'step 11 phone_of(146) in the new session');
+                      eq                      
+----------------------------------------------
+ ok: step 11 phone_of(146) in the new session
+(1 row)
+
+SELECT dblink_disconnect('fresh');
+ dblink_disconnect 
+-------------------
+ OK
+(1 row)
+
+SET ROLE regress_ebr_app;
+SET
+SELECT ebr_test.err($$CALL ebr.set_edition('ora$base')$$, '42501', 'step 11 the application role may no longer use ORA$BASE (ORA-38802)', 'permission denied to use edition');
+                                                                            err                                                                             
+------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: step 11 the application role may no longer use ORA$BASE (ORA-38802) [42501] permission denied to use edition "ora$base" | Oracle equivalent: ORA-38802
+(1 row)
+
+RESET ROLE;
+RESET
+\echo === STEP 12: retire the old edition: drop the crossedition triggers, drop ORA$BASE
+=== STEP 12: retire the old edition: drop the crossedition triggers, drop ORA$BASE
+CALL ebr.drop_trigger('employees_fwd_xed', 'employees_');
+CALL
+CALL ebr.drop_trigger('employees_rev_xed', 'employees_');
+CALL
+CALL ebr.drop_edition('ora$base', cascade => true);
+CALL
+SELECT edition_name, parent_edition_name, usable FROM ebr.editions ORDER BY edition_name;
+ edition_name | parent_edition_name | usable 
+--------------+---------------------+--------
+ ora$base     |                     | f
+ post_upgrade | ora$base            | t
+(2 rows)
+
+SELECT object_name, object_type, edition_name, status FROM ebr.objects_ae WHERE owner = 'ebr_app' ORDER BY 1, 3, 2;
+    object_name    | object_type  | edition_name | status 
+-------------------+--------------+--------------+--------
+ add_employee      | PROCEDURE    | ora$base     | VALID
+ add_employee      | PROCEDURE    | post_upgrade | VALID
+ app_directory     | VIEW         | ora$base     | VALID
+ app_directory     | VIEW         | post_upgrade | VALID
+ employees         | VIEW         | ora$base     | VALID
+ employees         | VIEW         | post_upgrade | VALID
+ employees_fwd_fn  | FUNCTION     | post_upgrade | VALID
+ employees_fwd_xed | NON-EXISTENT | post_upgrade | VALID
+ employees_rev_fn  | FUNCTION     | post_upgrade | VALID
+ employees_rev_xed | NON-EXISTENT | post_upgrade | VALID
+ phone_of          | FUNCTION     | ora$base     | VALID
+ phone_of          | FUNCTION     | post_upgrade | VALID
+(12 rows)
+
+\echo === STEP 13: drop the old column; the application keeps working
+=== STEP 13: drop the old column; the application keeps working
+\echo ===          (PostgreSQL needs CASCADE: the retired ORA$BASE views that use the column are dropped, where Oracle marks them INVALID)
+=== (PostgreSQL needs CASCADE: the retired ORA$BASE views that use the column are dropped, where Oracle marks them INVALID)
+ALTER TABLE employees_ DROP COLUMN phone_number CASCADE;
+NOTICE:  drop cascades to 2 other objects
+ALTER TABLE
+SELECT object_name, object_type, edition_name, status FROM ebr.objects_ae WHERE owner = 'ebr_app' ORDER BY 1, 3, 2;
+    object_name    | object_type  | edition_name | status 
+-------------------+--------------+--------------+--------
+ add_employee      | PROCEDURE    | ora$base     | VALID
+ add_employee      | PROCEDURE    | post_upgrade | VALID
+ app_directory     | VIEW         | post_upgrade | VALID
+ employees         | VIEW         | post_upgrade | VALID
+ employees_fwd_fn  | FUNCTION     | post_upgrade | VALID
+ employees_fwd_xed | NON-EXISTENT | post_upgrade | VALID
+ employees_rev_fn  | FUNCTION     | post_upgrade | VALID
+ employees_rev_xed | NON-EXISTENT | post_upgrade | VALID
+ phone_of          | FUNCTION     | ora$base     | VALID
+ phone_of          | FUNCTION     | post_upgrade | VALID
+(10 rows)
+
+CALL add_employee(500, 'Final', 'Check', '+49', '30.1234567');
+CALL
+SELECT ebr_test.eq(ebr_test.dir(), '100 Steven King +33 1.23456789 | 101 Neena Kochhar-Updated +1 515.123.4568 | 145 Johnny Russell +44 1344.429268 | 146 Karen Partners +44 1344.467268 | 200 Jennifer Whalen +91 80.4000.1234 | 300 Olga Oldapp +91 80.12345678 | 400 Newton Isaac +44 1632.960000 | 401 Nora Local +1 650.555.0199 | 500 Final Check +49 30.1234567', 'step 13 directory');
+          eq           
+-----------------------
+ ok: step 13 directory
+(1 row)
+
+SELECT ebr_test.eq(phone_of(500), '+49 30.1234567', 'step 13 phone_of(500)');
+            eq             
+---------------------------
+ ok: step 13 phone_of(500)
+(1 row)
+
+SELECT ebr_test.eq((SELECT string_agg(concat_ws(' ', employee_id, country_code, phone_number_within_country), ' | ' ORDER BY employee_id) FROM employees_),
+  '100 +33 1.23456789 | 101 +1 515.123.4568 | 145 +44 1344.429268 | 146 +44 1344.467268 | 200 +91 80.4000.1234 | 300 +91 80.12345678 | 400 +44 1632.960000 | 401 +1 650.555.0199 | 500 +49 30.1234567', 'step 13 raw table');
+          eq           
+-----------------------
+ ok: step 13 raw table
+(1 row)
+
+RESET search_path;
+RESET

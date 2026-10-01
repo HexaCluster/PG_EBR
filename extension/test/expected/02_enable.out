@@ -1,0 +1,105 @@
+-- ED-04: enabling a schema for editions creates one layer per non-root edition.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CREATE TABLE hr.t(id int);
+CREATE TABLE
+CREATE FUNCTION hr.f() RETURNS text LANGUAGE sql AS $$ SELECT 'base' $$;
+CREATE FUNCTION
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.enable_editions('HR');
+CALL
+SELECT ebr_test.eq((SELECT editionable_types FROM ebr.enabled_schema WHERE schema_name = 'hr'), '{view,function,procedure,type,trigger}'::text[], 'all editionable types by default');
+                  eq                  
+--------------------------------------
+ ok: all editionable types by default
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM pg_namespace WHERE nspname = 'hr$v2')::int, 1, 'layer hr$v2 created for existing edition');
+                      eq                      
+----------------------------------------------
+ ok: layer hr$v2 created for existing edition
+(1 row)
+
+SELECT ebr_test.eq((SELECT layer_schema FROM ebr.layer WHERE edition_name = 'ora$base' AND schema_name = 'hr')::text, 'hr', 'root layer is the schema itself');
+                 eq                  
+-------------------------------------
+ ok: root layer is the schema itself
+(1 row)
+
+SELECT ebr_test.eq((SELECT nspowner FROM pg_namespace WHERE nspname = 'hr$v2'), (SELECT nspowner FROM pg_namespace WHERE nspname = 'hr'), 'layer owned by schema owner');
+               eq                
+---------------------------------
+ ok: layer owned by schema owner
+(1 row)
+
+CALL ebr.create_edition('v3');
+CALL
+SELECT ebr_test.eq((SELECT count(*) FROM pg_namespace WHERE nspname = 'hr$v3')::int, 1, 'new edition creates layers for enabled schemas');
+                         eq                         
+----------------------------------------------------
+ ok: new edition creates layers for enabled schemas
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.enable_editions('hr')$$, '42710', 'already enabled');
+                                   err                                   
+-------------------------------------------------------------------------
+ ok: already enabled [42710] schema "hr" is already enabled for editions
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.enable_editions('nope')$$, '3F000', 'unknown schema');
+                                          err                                           
+----------------------------------------------------------------------------------------
+ ok: unknown schema [3F000] schema "nope" does not exist | Oracle equivalent: ORA-01918
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.enable_editions('pg_catalog')$$, '42501', 'system schema refused');
+                                         err                                          
+--------------------------------------------------------------------------------------
+ ok: system schema refused [42501] schema "pg_catalog" cannot be enabled for editions
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.enable_editions('ebr')$$, '42501', 'extension schema refused');
+                                       err                                        
+----------------------------------------------------------------------------------
+ ok: extension schema refused [42501] schema "ebr" cannot be enabled for editions
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.enable_editions('hr$v2')$$, '42501', 'layer schema refused');
+                                      err                                       
+--------------------------------------------------------------------------------
+ ok: layer schema refused [42501] schema "hr$v2" cannot be enabled for editions
+(1 row)
+
+CREATE SCHEMA sales;
+CREATE SCHEMA
+CALL ebr.enable_editions('sales');
+CALL
+SELECT ebr_test.err($$CALL ebr.enable_editions('other_x', types => ARRAY['table'])$$, '22023', 'tables are never editionable');
+                                                              err                                                               
+--------------------------------------------------------------------------------------------------------------------------------
+ ok: tables are never editionable [22023] editionable types must be among view, function, procedure, type, trigger; got {table}
+(1 row)
+
+SELECT schema_name, position FROM ebr.enabled_schema ORDER BY position;
+ schema_name | position 
+-------------+----------
+ hr          |        1
+ sales       |        2
+(2 rows)
+
+SELECT edition_name, schema_name, layer_schema FROM ebr.layer ORDER BY schema_name, layer_schema;
+ edition_name | schema_name | layer_schema 
+--------------+-------------+--------------
+ ora$base     | hr          | hr
+ v2           | hr          | hr$v2
+ v3           | hr          | hr$v3
+ ora$base     | sales       | sales
+ v2           | sales       | sales$v2
+ v3           | sales       | sales$v3
+(6 rows)
+

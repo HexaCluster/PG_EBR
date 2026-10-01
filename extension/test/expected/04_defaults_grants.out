@@ -1,0 +1,172 @@
+-- ED-07 default edition, ED-08 USE privilege.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.create_edition('v2'); CALL ebr.create_edition('v3');
+CALL
+CALL
+SELECT ebr_test.eq(ebr.default_edition(), 'ora$base', 'default edition starts at the root');
+                   eq                   
+----------------------------------------
+ ok: default edition starts at the root
+(1 row)
+
+SELECT ebr.search_path_for('v3');
+            search_path_for            
+---------------------------------------
+ "hr$v3", "hr$v2", hr, "$user", public
+(1 row)
+
+SELECT ebr_test.err($$SELECT ebr.search_path_for('nope')$$, '42704', 'search_path_for unknown edition');
+                                                   err                                                    
+----------------------------------------------------------------------------------------------------------
+ ok: search_path_for unknown edition [42704] edition "nope" does not exist | Oracle equivalent: ORA-38802
+(1 row)
+
+CALL ebr.set_default_edition('v2');
+CALL
+SELECT ebr_test.eq(ebr.default_edition(), 'v2', 'database default edition set');
+                eq                
+----------------------------------
+ ok: database default edition set
+(1 row)
+
+SELECT ebr_test.eq((SELECT c FROM pg_db_role_setting, unnest(setconfig) c WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database()) AND setrole = 0 AND c LIKE 'search_path=%'),
+                   'search_path="hr$v2", hr, "$user", public', 'database search_path carries the chain');
+                     eq                     
+--------------------------------------------
+ ok: database search_path carries the chain
+(1 row)
+
+CALL ebr.set_default_edition('v3', role => 'regress_ebr_app');
+CALL
+SELECT ebr_test.eq((SELECT c FROM pg_db_role_setting, unnest(setconfig) c WHERE setrole = 'regress_ebr_app'::regrole AND c LIKE 'search_path=%'),
+                   'search_path="hr$v3", "hr$v2", hr, "$user", public', 'role default edition');
+            eq            
+--------------------------
+ ok: role default edition
+(1 row)
+
+-- USE privilege (with the database default back at the root)
+CALL ebr.set_default_edition('ora$base');
+CALL
+CALL ebr.set_default_edition('ora$base', role => 'regress_ebr_app');
+CALL
+GRANT USAGE ON SCHEMA hr TO regress_ebr_app;
+GRANT
+SET ROLE regress_ebr_app;
+SET
+SELECT ebr_test.err($$CALL ebr.set_edition('v2')$$, '42501', 'no USE privilege on v2');
+                                                   err                                                   
+---------------------------------------------------------------------------------------------------------
+ ok: no USE privilege on v2 [42501] permission denied to use edition "v2" | Oracle equivalent: ORA-38802
+(1 row)
+
+CALL ebr.set_edition('ora$base');
+CALL
+SELECT ebr_test.eq(ebr.current_edition(), 'ora$base', 'root is usable by everyone');
+               eq               
+--------------------------------
+ ok: root is usable by everyone
+(1 row)
+
+RESET ROLE;
+RESET
+CALL ebr.grant_use('v3', 'regress_ebr_app');
+CALL
+SELECT ebr_test.eq(has_schema_privilege('regress_ebr_app', 'hr$v2', 'USAGE'), true, 'USE on v3 gives USAGE on the ancestor layer too');
+                         eq                          
+-----------------------------------------------------
+ ok: USE on v3 gives USAGE on the ancestor layer too
+(1 row)
+
+SET ROLE regress_ebr_app;
+SET
+CALL ebr.set_edition('v3');
+CALL
+SELECT ebr_test.eq(ebr.current_edition(), 'v3', 'granted edition usable');
+             eq             
+----------------------------
+ ok: granted edition usable
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.set_edition('v2')$$, '42501', 'USE on a child does not cover its parent (E12 step 11)', 'permission denied');
+                                                                   err                                                                   
+-----------------------------------------------------------------------------------------------------------------------------------------
+ ok: USE on a child does not cover its parent (E12 step 11) [42501] permission denied to use edition "v2" | Oracle equivalent: ORA-38802
+(1 row)
+
+RESET ROLE;
+RESET
+CALL ebr.revoke_use('v3', 'regress_ebr_app');
+CALL
+SELECT ebr_test.eq(has_schema_privilege('regress_ebr_app', 'hr$v3', 'USAGE'), false, 'revoke removes USAGE');
+            eq            
+--------------------------
+ ok: revoke removes USAGE
+(1 row)
+
+SELECT ebr_test.eq(has_schema_privilege('regress_ebr_app', 'hr$v2', 'USAGE'), false, 'revoke removes implied ancestor USAGE');
+                    eq                     
+-------------------------------------------
+ ok: revoke removes implied ancestor USAGE
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.use_grant)::int, 0, 'grant registry empty');
+            eq            
+--------------------------
+ ok: grant registry empty
+(1 row)
+
+CALL ebr.grant_use('v2', 'PUBLIC');
+CALL
+SELECT ebr_test.eq(has_schema_privilege('regress_ebr_dev', 'hr$v2', 'USAGE'), true, 'USE granted to PUBLIC');
+            eq             
+---------------------------
+ ok: USE granted to PUBLIC
+(1 row)
+
+CALL ebr.revoke_use('v2', 'public');
+CALL
+SELECT ebr_test.err($$CALL ebr.grant_use('nope', 'regress_ebr_app')$$, '42704', 'grant on unknown edition');
+                                                err                                                
+---------------------------------------------------------------------------------------------------
+ ok: grant on unknown edition [42704] edition "nope" does not exist | Oracle equivalent: ORA-38802
+(1 row)
+
+-- R-04: the database default edition is usable without USE
+CALL ebr.set_default_edition('v3');
+CALL
+SET ROLE regress_ebr_app;
+SET
+CALL ebr.set_edition('v3');
+CALL
+SELECT ebr_test.eq(ebr.current_edition(), 'v3', 'default edition usable without USE (R-04)');
+                      eq                       
+-----------------------------------------------
+ ok: default edition usable without USE (R-04)
+(1 row)
+
+SELECT ebr_test.eq(has_schema_privilege('hr$v2', 'USAGE') AND has_schema_privilege('hr$v3', 'USAGE'), true, 'its layers are readable (PUBLIC USAGE on the default chain)');
+                               eq                                
+-----------------------------------------------------------------
+ ok: its layers are readable (PUBLIC USAGE on the default chain)
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.set_edition('v2')$$, '42501', 'but not its ancestors that are not granted');
+                                                             err                                                             
+-----------------------------------------------------------------------------------------------------------------------------
+ ok: but not its ancestors that are not granted [42501] permission denied to use edition "v2" | Oracle equivalent: ORA-38802
+(1 row)
+
+RESET ROLE;
+RESET
+CALL ebr.set_default_edition('ora$base');
+CALL
+RESET search_path;
+RESET
