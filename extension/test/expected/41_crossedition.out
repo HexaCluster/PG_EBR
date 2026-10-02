@@ -147,10 +147,10 @@ BEGIN
   RETURN NEW;
 END $$;
 CREATE FUNCTION
-SELECT ebr_test.eq((SELECT array_to_string(proconfig, ';') FROM pg_proc WHERE oid = '"hr$c2".fwd_fn()'::regprocedure) LIKE '%ebr.xt_context=forward:c2%', true, 're-pinned after CREATE OR REPLACE');
-                  eq                   
----------------------------------------
- ok: re-pinned after CREATE OR REPLACE
+SELECT ebr_test.eq((SELECT array_to_string(proconfig, ';') FROM pg_proc WHERE oid = '"hr$c2".fwd_fn()'::regprocedure), 'search_path="hr$c2", "hr$c1", hr, "$user", public', 'body re-pinned to its edition after CREATE OR REPLACE');
+                            eq                             
+-----------------------------------------------------------
+ ok: body re-pinned to its edition after CREATE OR REPLACE
 (1 row)
 
 CALL ebr.set_edition('ora$base');

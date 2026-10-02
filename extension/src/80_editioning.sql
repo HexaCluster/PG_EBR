@@ -201,6 +201,12 @@ BEGIN
     END IF;
 END $$;
 
+-- Applies a forward crossedition trigger to rows of its table with only that trigger firing.
+-- Implemented in C (pg_ebr.c): it builds its own UPDATE from the registry and the catalogs and
+-- runs it with the caller's privileges. Returns {last key, rows}.
+CREATE FUNCTION ebr._apply_forward(p_version integer, p_batch integer, p_after text) RETURNS text[]
+LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_apply_forward';
+
 -- DBMS_SQL.PARSE(..., apply_crossedition_trigger => ...): run a no-op update of every row with
 -- only this forward trigger firing (R-29). With batch_size, commits after each batch (the
 -- procedure must then be called outside an explicit transaction block).
@@ -209,9 +215,6 @@ LANGUAGE plpgsql AS $$
 DECLARE
     v_cur text := ebr.current_edition();
     v ebr.trigger_version;
-    v_col name;
-    v_pk name;
-    v_pktype text;
     v_last text;
     v_n bigint;
     v_total bigint := 0;
@@ -223,47 +226,13 @@ BEGIN
     IF NOT FOUND THEN
         PERFORM ebr._raise('42704', format('forward crossedition trigger "%s" for table %s does not exist', p_trigger, p_table), 'ORA-04080');
     END IF;
-    IF ebr.native_dispatch() THEN
-        -- C dispatch: apply mode lives in the library, not in a session setting (limitation L-19)
-        LOOP
-            SELECT r[1], r[2]::bigint INTO v_last, v_n
-            FROM ebr._native_apply(v.version_id, batch_size, v_last) r;
-            v_total := v_total + v_n;
-            EXIT WHEN batch_size IS NULL OR v_n = 0;
-            COMMIT;
-        END LOOP;
-        RAISE NOTICE 'crossedition trigger % applied to % rows of %', p_trigger, v_total, p_table;
-        RETURN;
-    END IF;
-    SELECT attname INTO v_col FROM pg_attribute
-    WHERE attrelid = p_table AND attnum > 0 AND NOT attisdropped AND attgenerated = '' AND attidentity <> 'a'
-    ORDER BY attnum LIMIT 1;
-    IF batch_size IS NULL THEN
-        PERFORM set_config('ebr.apply_trigger', v.version_id::text, true);
-        EXECUTE format('UPDATE %s SET %I = %I', p_table, v_col, v_col);
-        GET DIAGNOSTICS v_total = ROW_COUNT;
-        PERFORM set_config('ebr.apply_trigger', '', true);
-    ELSE
-        SELECT a.attname, format_type(a.atttypid, a.atttypmod) INTO v_pk, v_pktype
-        FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
-        WHERE i.indrelid = p_table AND i.indisprimary AND i.indnatts = 1;
-        IF v_pk IS NULL THEN
-            PERFORM ebr._raise('0A000', format('batched apply needs a single-column primary key on %s', p_table));
-        END IF;
-        LOOP
-            PERFORM set_config('ebr.apply_trigger', v.version_id::text, true);
-            EXECUTE format('WITH b AS (SELECT %1$I AS k FROM %2$s WHERE %3$s ORDER BY 1 LIMIT %4$s), '
-                           'u AS (UPDATE %2$s t SET %5$I = t.%5$I FROM b WHERE t.%1$I = b.k RETURNING t.%1$I AS k) '
-                           'SELECT max(k)::text, count(*) FROM u',
-                           v_pk, p_table,
-                           CASE WHEN v_last IS NULL THEN 'true' ELSE format('%I > %L::%s', v_pk, v_last, v_pktype) END,
-                           batch_size, v_col)
-            INTO v_last, v_n;
-            PERFORM set_config('ebr.apply_trigger', '', true);
-            EXIT WHEN v_n = 0;
-            v_total := v_total + v_n;
-            COMMIT;
-        END LOOP;
-    END IF;
+    -- apply mode is held by the C function while it runs its own UPDATE (R-29)
+    LOOP
+        SELECT r[1], r[2]::bigint INTO v_last, v_n
+        FROM ebr._apply_forward(v.version_id, batch_size, v_last) r;
+        v_total := v_total + v_n;
+        EXIT WHEN batch_size IS NULL OR v_n = 0;
+        COMMIT;
+    END LOOP;
     RAISE NOTICE 'crossedition trigger % applied to % rows of %', p_trigger, v_total, p_table;
 END $$;

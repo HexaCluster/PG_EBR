@@ -1,36 +1,34 @@
 /*
- * pg_ebr_native: optional C companion of pg_ebr.
+ * pg_ebr.c: the C part of pg_ebr (Oracle Edition-Based Redefinition for PostgreSQL).
+ * No PostgreSQL core changes and no new hooks: only existing extension APIs and hooks.
  *
- * 1. ebr.trigger_fires(version_id): C implementation of the WHEN condition of every
- * editioned trigger version. Same decision as the PL/pgSQL version (extension/src/70_triggers.sql),
- * computed from a per-backend in-memory copy of the trigger registry and edition tree.
+ * 1. ebr.trigger_fires(version_id): the WHEN condition of every editioned trigger version.
+ *    Computed from a per-backend in-memory copy of the trigger registry and edition tree.
+ *    - Registry and edition tree are reloaded after a relcache invalidation of ebr.registry_gen.
+ *      Every statement that changes ebr.edition, ebr.layer, ebr.enabled_schema, ebr.setting or
+ *      ebr.trigger_version touches that table (statement trigger in 95_packaging.sql), and
+ *      PostgreSQL delivers the invalidation to every backend.
+ *    - The session edition is recomputed when search_path or the current user changes.
+ *    - The crossedition context (R-28) and apply mode (R-29) are held in this library, never in
+ *      session settings, so a session cannot fake them: crossedition trigger bodies are tracked
+ *      with the fmgr hook, and apply mode is held by ebr._apply_forward() while it runs its own
+ *      UPDATE.
  *
- * Cache validity:
- *   - registry and edition tree: reloaded after a relcache invalidation of ebr.registry_gen. Every
- *     statement that changes ebr.edition, ebr.layer, ebr.enabled_schema, ebr.setting or
- *     ebr.trigger_version touches that table (statement trigger in 95_packaging.sql), and
- *     PostgreSQL delivers the invalidation to every backend, including this one at the next
- *     command. CacheRegisterRelcacheCallback is an existing extension API, not a new hook.
- *   - session edition: recomputed when search_path or the current user changes (the PL/pgSQL
- *     version derives it from current_schemas(), which depends on both).
- *   - the crossedition context (R-28) and apply mode (R-29) live in this library, not in session
- *     settings, so a session cannot fake them (limitation L-19): crossedition trigger bodies are tracked
- *     with the fmgr hook (an existing hook), and apply mode is held by ebr._native_apply() while
- *     it runs its own UPDATE. The settings ebr.xt_context / ebr.apply_trigger are ignored here.
+ * 2. ProcessUtility hook (active while ebr.hooks = on, the default):
+ *    - DROP TRIGGER name ON table and ALTER TABLE ... ENABLE / DISABLE TRIGGER name accept the
+ *      logical trigger name and act on the current edition's version (Oracle E06);
+ *    - ALTER FUNCTION / PROCEDURE, ALTER VIEW, COMMENT ON, ALTER ... OWNER TO and GRANT / REVOKE
+ *      on an inherited editioned object first give the current edition its own copy (R-12); a
+ *      schema-qualified GRANT / REVOKE on another edition's version is refused.
  *
- * 2. A ProcessUtility hook (an existing PostgreSQL hook), active when ebr.native_hooks = on:
- *   - DROP TRIGGER name ON table and ALTER TABLE ... ENABLE / DISABLE TRIGGER name accept the
- *     logical trigger name and act on the current edition's version (Oracle E06);
- *   - ALTER FUNCTION / PROCEDURE, ALTER VIEW, COMMENT ON, ALTER ... OWNER TO and GRANT / REVOKE
- *     on an inherited editioned object first give the current edition its own copy (Oracle R-12);
- *     a schema-qualified GRANT / REVOKE on another edition's version is refused.
- *   The decisions are made by SQL helpers in pg_ebr (97_tools.sql); this file only routes.
+ * 3. post_parse_analyze hook (same switch): references to editioned functions, procedures and
+ *    views that resolved to the root version in a base schema (schema-qualified names) are
+ *    swapped for the version the session's edition sees (R-10). A version with a different shape
+ *    (columns, result type) is refused.
  *
- * 3. A post_parse_analyze hook (an existing hook), active when ebr.native_hooks = on: references
- *   to editioned functions, procedures and views that resolved to the root version in a base
- *   schema (schema-qualified names) are swapped for the version the session's edition sees
- *   (Oracle R-10). A version with a different shape (columns, result type) is refused.
- *   Load it for every session with session_preload_libraries or shared_preload_libraries.
+ * Decisions are made by SQL helpers in the install script; this file only routes. Load the
+ * library in every session with shared_preload_libraries (or session_preload_libraries) so that
+ * the hooks are active from the first statement.
  */
 #include "postgres.h"
 
@@ -105,7 +103,7 @@ static int	xt_depth = 0;
 static char xt_kind[MAX_XT_DEPTH];
 static int	xt_ed[MAX_XT_DEPTH];
 
-/* apply mode: the version being applied by ebr._native_apply(), or -1 */
+/* apply mode: the version being applied by ebr._apply_forward(), or -1 */
 static int32 apply_version = -1;
 
 static char *sess_path = NULL;
@@ -162,7 +160,7 @@ load_cache(void)
 		callback_registered = true;
 	}
 	if (cache_cxt == NULL)
-		cache_cxt = AllocSetContextCreate(TopMemoryContext, "pg_ebr_native cache", ALLOCSET_SMALL_SIZES);
+		cache_cxt = AllocSetContextCreate(TopMemoryContext, "pg_ebr cache", ALLOCSET_SMALL_SIZES);
 	else
 		MemoryContextReset(cache_cxt);
 	sess_path = NULL;
@@ -175,11 +173,11 @@ load_cache(void)
 	gen_relid = get_relname_relid("registry_gen", get_namespace_oid("ebr", false));
 
 	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "pg_ebr_native: SPI_connect failed");
+		elog(ERROR, "pg_ebr: SPI_connect failed");
 
 	ret = SPI_execute("SELECT edition_name, parent_name FROM ebr.edition", true, 0);
 	if (ret != SPI_OK_SELECT)
-		elog(ERROR, "pg_ebr_native: cannot read ebr.edition");
+		elog(ERROR, "pg_ebr: cannot read ebr.edition");
 	n_editions = (int) SPI_processed;
 	ed_names = MemoryContextAllocZero(cache_cxt, sizeof(char *) * Max(n_editions, 1));
 	ed_parent = MemoryContextAllocZero(cache_cxt, sizeof(int) * Max(n_editions, 1));
@@ -195,7 +193,7 @@ load_cache(void)
 	ret = SPI_execute("SELECT version_id, table_oid::oid, trigger_name::text, edition_name, kind, nonexistent "
 					  "FROM ebr.trigger_version ORDER BY table_oid::oid, trigger_name", true, 0);
 	if (ret != SPI_OK_SELECT)
-		elog(ERROR, "pg_ebr_native: cannot read ebr.trigger_version");
+		elog(ERROR, "pg_ebr: cannot read ebr.trigger_version");
 	n_versions = (int) SPI_processed;
 	versions = MemoryContextAllocZero(cache_cxt, sizeof(Version) * Max(n_versions, 1));
 	group_start = MemoryContextAllocZero(cache_cxt, sizeof(int) * Max(n_versions, 1));
@@ -237,7 +235,7 @@ load_cache(void)
 					  "FROM ebr.trigger_version tv JOIN pg_trigger tg ON tg.oid = tv.trigger_oid "
 					  "WHERE tv.kind <> 'regular' AND NOT tv.nonexistent ORDER BY tg.tgfoid, tv.version_id", true, 0);
 	if (ret != SPI_OK_SELECT)
-		elog(ERROR, "pg_ebr_native: cannot read crossedition functions");
+		elog(ERROR, "pg_ebr: cannot read crossedition functions");
 	n_xfuncs = (int) SPI_processed;
 	xfunc_oid = MemoryContextAllocZero(cache_cxt, sizeof(Oid) * Max(n_xfuncs, 1));
 	xfunc_kind = MemoryContextAllocZero(cache_cxt, sizeof(char) * Max(n_xfuncs, 1));
@@ -273,9 +271,9 @@ refresh_session(void)
 	if (sess_path != NULL && user == sess_user && strcmp(path, sess_path) == 0)
 		return;
 	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "pg_ebr_native: SPI_connect failed");
+		elog(ERROR, "pg_ebr: SPI_connect failed");
 	if (SPI_execute("SELECT ebr.current_edition()", true, 1) != SPI_OK_SELECT)
-		elog(ERROR, "pg_ebr_native: cannot evaluate ebr.current_edition()");
+		elog(ERROR, "pg_ebr: cannot evaluate ebr.current_edition()");
 	name = SPI_processed == 1 ? SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1) : NULL;
 	sess_ed = name ? ed_index(name) : -1;
 	SPI_finish();
@@ -312,7 +310,7 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(v->edition != ctx_ed && chain_pos(v->edition, ctx_ed) >= 0);
 	}
 
-	/* R-29: while ebr._native_apply() runs, only the applied trigger fires */
+	/* R-29: while ebr._apply_forward() runs, only the applied trigger fires */
 	if (apply_version >= 0)
 		PG_RETURN_BOOL(apply_version == id);
 
@@ -350,7 +348,7 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 
 
 /* -------------------------------------------------------------------------------------------
- * fmgr hook: track crossedition trigger bodies (limitation L-19, D-026)
+ * fmgr hook: track crossedition trigger bodies (R-28, D-026)
  * -----------------------------------------------------------------------------------------*/
 
 static needs_fmgr_hook_type prev_needs_fmgr_hook = NULL;
@@ -399,15 +397,15 @@ ebr_fmgr_hook(FmgrHookEventType event, FmgrInfo *flinfo, Datum *private)
 }
 
 /*
- * ebr._native_apply(version_id, batch_size, after): apply a forward crossedition trigger to the
+ * ebr._apply_forward(version_id, batch_size, after): apply a forward crossedition trigger to the
  * rows of its table (R-29). The UPDATE is built here from the registry and the catalogs, never
  * taken from the caller, and runs with the caller's privileges; apply mode is held in this
  * library only while it runs. Returns {last key, rows}; without batch_size the whole table.
  */
-PG_FUNCTION_INFO_V1(ebr_native_apply);
+PG_FUNCTION_INFO_V1(ebr_apply_forward);
 
 Datum
-ebr_native_apply(PG_FUNCTION_ARGS)
+ebr_apply_forward(PG_FUNCTION_ARGS)
 {
 	int32		version = PG_GETARG_INT32(0);
 	int32		batch = PG_ARGISNULL(1) ? 0 : PG_GETARG_INT32(1);
@@ -433,7 +431,7 @@ ebr_native_apply(PG_FUNCTION_ARGS)
 	rel = quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid));
 
 	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "pg_ebr_native: SPI_connect failed");
+		elog(ERROR, "pg_ebr: SPI_connect failed");
 	{
 		Oid			types[1] = {OIDOID};
 		Datum		values[1] = {ObjectIdGetDatum(relid)};
@@ -442,7 +440,7 @@ ebr_native_apply(PG_FUNCTION_ARGS)
 							  "AND NOT attisdropped AND attgenerated = '' AND attidentity <> 'a' ORDER BY attnum LIMIT 1",
 							  1, types, values, NULL, true, 1);
 		if (SPI_processed != 1)
-			elog(ERROR, "pg_ebr_native: no updatable column");
+			elog(ERROR, "pg_ebr: no updatable column");
 		col = MemoryContextStrdup(caller, SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1));
 		if (batch > 0)
 		{
@@ -472,7 +470,7 @@ ebr_native_apply(PG_FUNCTION_ARGS)
 	PG_TRY();
 	{
 		if (SPI_execute(sql, false, 0) != SPI_OK_SELECT)
-			elog(ERROR, "pg_ebr_native: apply failed");
+			elog(ERROR, "pg_ebr: apply failed");
 		last = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
 		count = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2);
 		last = last ? MemoryContextStrdup(caller, last) : NULL;
@@ -501,7 +499,7 @@ ebr_native_apply(PG_FUNCTION_ARGS)
  * -----------------------------------------------------------------------------------------*/
 
 static ProcessUtility_hook_type prev_ProcessUtility = NULL;
-static bool native_hooks = false;
+static bool hooks_enabled = true;
 
 static bool
 hooks_active(void)
@@ -509,7 +507,7 @@ hooks_active(void)
 	const char *internal;
 
 	/* never while an extension script runs (pg_ebr's own install or update included) */
-	if (!native_hooks || !IsTransactionState() || creating_extension)
+	if (!hooks_enabled || !IsTransactionState() || creating_extension)
 		return false;
 	if (!OidIsValid(get_extension_oid("pg_ebr", true)))
 		return false;
@@ -529,9 +527,9 @@ spi_value(const char *sql, int nargs, Oid *types, Datum *values)
 	char	   *result = NULL;
 
 	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "pg_ebr_native: SPI_connect failed");
+		elog(ERROR, "pg_ebr: SPI_connect failed");
 	if (SPI_execute_with_args(sql, nargs, types, values, NULL, false, 1) < 0)
-		elog(ERROR, "pg_ebr_native: SPI failed: %s", sql);
+		elog(ERROR, "pg_ebr: SPI failed: %s", sql);
 	if (SPI_processed > 0 && SPI_tuptable != NULL)
 	{
 		char	   *v = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
@@ -873,7 +871,7 @@ resolve_prepare(void)
 		ctl.keysize = sizeof(Oid) * 2;
 		ctl.entrysize = sizeof(ResolveEntry);
 		ctl.hcxt = TopMemoryContext;
-		resolve_cache = hash_create("pg_ebr_native resolve", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		resolve_cache = hash_create("pg_ebr resolve", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	}
 	resolve_path = MemoryContextStrdup(TopMemoryContext, path);
 	resolve_user = GetUserId();
@@ -1066,9 +1064,10 @@ ebr_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
 void
 _PG_init(void)
 {
-	DefineCustomBoolVariable("ebr.native_hooks",
-							 "Route DDL through pg_ebr's ProcessUtility hook (logical trigger names, implicit actualization).",
-							 NULL, &native_hooks, false, PGC_SUSET, 0, NULL, NULL, NULL);
+	DefineCustomBoolVariable("ebr.hooks",
+							 "pg_ebr DDL routing and edition-aware resolution of schema-qualified names.",
+							 "Off: native DDL on inherited objects is refused by the event triggers instead of actualizing, and schema-qualified names mean the root edition.",
+							 &hooks_enabled, true, PGC_SUSET, 0, NULL, NULL, NULL);
 	prev_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = ebr_ProcessUtility;
 	prev_needs_fmgr_hook = needs_fmgr_hook;

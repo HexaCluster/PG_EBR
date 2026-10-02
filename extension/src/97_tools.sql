@@ -4,7 +4,7 @@
 --   * a late-bound body that names an editioned object with its schema (hr.f): the schema always
 --     means the root edition's layer (limitation L-01);
 --   * a function with its own search_path, which ignores the session edition (R-02).
--- Crossedition trigger functions pinned by pg_ebr are not reported.
+-- Crossedition trigger functions, which pg_ebr pins on purpose (R-27), are not reported.
 CREATE FUNCTION ebr.lint() RETURNS TABLE (object text, issue text)
 LANGUAGE sql STABLE AS $$
     WITH ed AS (
@@ -23,7 +23,8 @@ LANGUAGE sql STABLE AS $$
     SELECT c.object, 'has its own search_path setting: it ignores the session edition (R-02)'
     FROM code c
     WHERE EXISTS (SELECT 1 FROM unnest(c.proconfig) x WHERE x LIKE 'search_path=%')
-      AND NOT EXISTS (SELECT 1 FROM unnest(c.proconfig) x WHERE x LIKE 'ebr.xt_context=%')
+      AND NOT EXISTS (SELECT 1 FROM ebr.trigger_version tv JOIN pg_trigger tg ON tg.oid = tv.trigger_oid
+                      WHERE tv.kind <> 'regular' AND tg.tgfoid = c.oid)
 $$;
 
 -- Prepare DROP EXTENSION pg_ebr: keep the default edition's behaviour with plain PostgreSQL.
@@ -83,7 +84,7 @@ END $$;
 REVOKE EXECUTE ON PROCEDURE ebr.prepare_uninstall() FROM PUBLIC;
 
 -- ---------------------------------------------------------------------------------------------
--- Helpers for the ProcessUtility hook of pg_ebr_native (ebr.native_hooks = on, D-022 step 2).
+-- Helpers for the hooks in pg_ebr.c (ebr.hooks, D-024).
 -- They are plain SQL so that the behaviour is defined (and testable) here, not in C.
 -- ---------------------------------------------------------------------------------------------
 
@@ -158,7 +159,7 @@ BEGIN
     RETURN v.physical_name;
 END $$;
 
--- For the post_parse_analyze hook (step 3): the version of an editioned object that the current
+-- For the post_parse_analyze hook: the version of an editioned object that the current
 -- edition sees, for a reference that resolved to the root version in a base schema (a
 -- schema-qualified name, Oracle R-10). Returns the same oid when nothing else applies, and NULL
 -- when the object does not exist in the current edition (dropped there).

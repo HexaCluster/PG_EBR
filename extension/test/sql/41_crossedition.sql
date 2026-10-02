@@ -64,7 +64,7 @@ BEGIN
   INSERT INTO t09b VALUES (NEW.id + 1000, 'from fwd');
   RETURN NEW;
 END $$;
-SELECT ebr_test.eq((SELECT array_to_string(proconfig, ';') FROM pg_proc WHERE oid = '"hr$c2".fwd_fn()'::regprocedure) LIKE '%ebr.xt_context=forward:c2%', true, 're-pinned after CREATE OR REPLACE');
+SELECT ebr_test.eq((SELECT array_to_string(proconfig, ';') FROM pg_proc WHERE oid = '"hr$c2".fwd_fn()'::regprocedure), 'search_path="hr$c2", "hr$c1", hr, "$user", public', 'body re-pinned to its edition after CREATE OR REPLACE');
 CALL ebr.set_edition('ora$base');
 INSERT INTO t09 (id, a) VALUES (5, 50);
 SELECT ebr_test.eq(ebr_test.log09(1005), '', 'the body''s insert did not fire the regular trigger');

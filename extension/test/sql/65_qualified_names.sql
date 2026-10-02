@@ -1,8 +1,6 @@
--- Step 3 of the native track: schema-qualified references follow the session's edition
--- (Oracle R-10; limitation L-01 without the hooks). post_parse_analyze hook of pg_ebr_native.
+-- Schema-qualified references follow the session's edition (Oracle R-10): post_parse_analyze
+-- hook of pg_ebr.c (ebr.hooks, on by default; limitation L-01 when switched off).
 \i test/reset.sql
-LOAD 'pg_ebr_native';
-SET ebr.native_hooks = on;
 CREATE SCHEMA hr;
 CALL ebr.enable_editions('hr');
 CALL ebr.set_edition('ora$base');
@@ -42,8 +40,8 @@ CALL ebr.set_edition('v2');
 SELECT ebr_test.err($$SELECT * FROM hr.w$$, '42P17', 'different column shape refused', 'different');
 SELECT ebr_test.eq((SELECT b FROM w), 'b', 'the unqualified name works');
 -- hooks off: qualified names mean the root layer again (L-01)
-SET ebr.native_hooks = off;
+SET ebr.hooks = off;
 SELECT ebr_test.eq(hr.f(), 'f base', 'hooks off: root version');
-RESET ebr.native_hooks;
+RESET ebr.hooks;
 DEALLOCATE q;
 RESET search_path;

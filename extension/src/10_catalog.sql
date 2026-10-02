@@ -39,7 +39,7 @@ CREATE TABLE ebr.layer (
 -- path_tail (default '"$user", public': entries kept after the edition chain in generated
 -- search_path values), root_retired_at (set when the installed root edition is retired).
 CREATE TABLE ebr.setting (
-    name  text PRIMARY KEY CHECK (name IN ('default_edition', 'path_tail', 'root_retired_at', 'native_dispatch')),
+    name  text PRIMARY KEY CHECK (name IN ('default_edition', 'path_tail', 'root_retired_at')),
     value text NOT NULL
 );
 
