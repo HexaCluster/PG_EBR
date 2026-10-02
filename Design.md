@@ -15,7 +15,7 @@ PostgreSQL has no editions, and pg_ebr may not change PostgreSQL's source code o
 - functions' `SET` clauses;
 - the catalog functions (`pg_get_viewdef`, `pg_get_functiondef`, `pg_get_triggerdef`).
 
-The extension is a C library (`pg_ebr.so`) for the per-row hot path and the hooks, plus SQL and PL/pgSQL for everything else (D-027). It uses existing PostgreSQL hooks and APIs only; nothing changes PostgreSQL core. Custom C extensions are required, so managed PostgreSQL services are out of scope.
+The extension is a C library (`pg_ebr.so`) that holds all of its logic: the per-row hot path, the hooks and every function and procedure (D-027, D-029). The SQL install script creates only tables, views, row-level security policies and the `LANGUAGE c` declarations. It uses existing PostgreSQL hooks and APIs only; nothing changes PostgreSQL core. Custom C extensions are required, so managed PostgreSQL services are out of scope.
 
 Before the design was fixed, two things were established by experiment:
 
@@ -153,6 +153,16 @@ Native `CREATE [OR REPLACE] TRIGGER` creates the version for the current edition
 
 ## 7a. The C library
 
+The library has six source files:
+- `pg_ebr.c`: trigger dispatch, the hooks, crossedition context and the editioning-view wrapper;
+- `ebr_common.c` / `ebr_common.h`: helpers shared by the C modules (error raising with the Oracle code, SPI query helpers, the edition graph, `search_path` parsing and building);
+- `ebr_editions.c`: the SQL-callable functions and procedures for editions, sessions, default editions, USE grants and `sys_context`;
+- `ebr_objects.c`: editioned objects: classification, visible versions, markers, rendering definitions, actualize and drop, the ORA-38818 rules, privileges and re-binding of dependents;
+- `ebr_triggers.c`: trigger versions, crossedition commands (the batched apply commits through a non-atomic SPI connection), editioning views and row triggers declared on them;
+- `ebr_ddl.c`: the event trigger pipeline, restore and registry change notification, the row-level security helpers, lint, uninstall preparation and the helpers the hooks call.
+
+Simple catalog lookups use the system caches. Catalog queries and rendering run as SQL through SPI. Each fixed query is prepared once per call site and its plan is kept (PostgreSQL re-plans it when the objects it uses or `search_path` change); statements built at run time, such as DDL, are never cached (D-030). Queries run with every argument passed as text and cast in the statement, so definitions are printed exactly as PostgreSQL prints them. Where the earlier PL/pgSQL caught errors (re-binding a dependent), the C code runs the step in a subtransaction. The bodies of generated function markers stay PL/pgSQL, so a dump carries their message. Messages, SQLSTATEs, Oracle codes and hints are the same as before the port; the test suite checks them.
+
 `extension/pg_ebr.c` implements `ebr.trigger_fires` from a per-backend memory cache of the registry and the edition tree.
 
 **Keeping the cache correct**
@@ -175,7 +185,7 @@ Native `CREATE [OR REPLACE] TRIGGER` creates the version for the current edition
 
 The library installs two hooks. They are active while `ebr.hooks` is on, which is the default; the setting is superuser-only. Load the library in every session with `shared_preload_libraries` (or `session_preload_libraries`) so they apply from the first statement. The hooks:
 - stand aside while an extension script runs and during pg_ebr's own DDL;
-- take every decision through a SQL helper, so C only routes (D-024).
+- take every decision through a SQL-callable helper, so the hook only routes (D-024); since D-029 those helpers are C functions too.
 
 With `ebr.hooks = off`, the event triggers underneath stay in force as the safety net: they refuse changes to inherited objects instead of copying them.
 
@@ -326,6 +336,8 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | D-026 | Trigger context held in the library (fmgr hook, C apply), not in session settings |
 | D-027 | The C library is required; no pure-SQL mode; managed services out of scope |
 | D-028 | Row triggers on editioning views: on the base table behind a C wrapper, firing only for DML through the view |
+| D-029 | Editioning logic ported from PL/pgSQL to C in four stages; suite byte-identical at each stage |
+| D-030 | Fixed SPI queries keep a prepared plan per call site; dynamic statements are not cached |
 
 ## 12. Limitations
 
@@ -356,23 +368,23 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 
 **Test runs.** `scripts/build_and_test.sh` builds and installs the extension, runs the suite with the library loaded in every session, then runs the dump / restore test.
 
-**Sources.** `extension/pg_ebr.c` is the C library. `extension/src/*.sql` is assembled in name order into `sql/pg_ebr--0.1.0.sql`:
+**Sources.** `extension/pg_ebr.c`, `ebr_common.c`, `ebr_editions.c`, `ebr_objects.c` and `ebr_triggers.c` are the C library. `extension/src/*.sql` is assembled in name order into `sql/pg_ebr--0.1.0.sql`:
 
 | File | Contents |
 |---|---|
 | 10 | catalog |
-| 20 | helpers: error raising, name rules, chains, `search_path` parsing and building |
-| 30 | editions and sessions |
-| 40 | dictionary basics |
-| 50 | editioned objects, markers, actualize, dependency rules, privileges |
-| 60 | dependent rebinding |
-| 70 | triggers and dispatch |
-| 80 | editioning views and crossedition triggers |
+| 20 | helpers: error raising, name rules, chains, `search_path` parsing and building (C) |
+| 30 | editions and sessions (C) |
+| 40 | dictionary basics (`sys_context` in C) |
+| 50 | editioned objects, markers, actualize, dependency rules, privileges (C) |
+| 60 | dependent rebinding (C) |
+| 70 | triggers and dispatch (C) |
+| 80 | editioning views and crossedition triggers (C) |
 | 85 | object dictionary views |
-| 90 | event triggers |
-| 95 | packaging and restore |
-| 96 | row-level security for registry writes |
-| 97 | lint, uninstall, helpers for the hooks |
+| 90 | event triggers (C) |
+| 95 | packaging and restore (C) |
+| 96 | row-level security for registry writes (C helpers) |
+| 97 | lint, uninstall, helpers for the hooks (C) |
 
 **Test first.** Every behaviour starts as a failing pg_regress test, written from the capability it covers and, where one exists, from the Oracle rule it copies. The test helpers are:
 - `ebr_test.eq(actual, expected, label)`;

@@ -5,7 +5,7 @@
 pg_ebr lets several versions of an application's database code (views, functions, procedures, types and triggers) live side by side in one database. Each session chooses its *edition*. Tables stay shared, and crossedition triggers keep old and new column layouts in step while both application versions run. This is the Oracle technique for online application upgrades, and pg_ebr brings it to PostgreSQL:
 
 - no changes to PostgreSQL source code; only hooks and extension APIs that PostgreSQL already provides;
-- a C library (`pg_ebr.so`) for the per-row hot path and the hooks, plus SQL and PL/pgSQL;
+- a C library (`pg_ebr.so`) that holds all of the logic: the per-row hot path, the hooks, and every function and procedure of the editioning logic (the SQL install script only creates tables, views, policies and the C declarations);
 - standard `CREATE EXTENSION pg_ebr`.
 
 > **Status:** version 0.1.0, experimental. Built and tested on PostgreSQL 18.6. The Oracle reference behaviour was verified on Oracle Database 23ai Free.
@@ -74,6 +74,7 @@ CREATE EXTENSION pg_ebr;
 
 - **Trigger dispatch.** Every editioned trigger checks, per row, whether it belongs to the session's edition. pg_ebr does this from an in-memory cache: about 0.02 microseconds per row and trigger version on bulk inserts, and 0.6 on single-row statements.
 - **Trigger context that cannot be faked.** The context of crossedition triggers and of a backfill is held inside the library, so a session cannot switch triggers off with a setting.
+- **Editioning logic in C.** Editions (create, drop, retire, enable schemas, `set_edition`, defaults, USE grants, `sys_context`), editioned objects (markers, actualize, per-edition drop, dependency rules, privileges, re-binding of dependents), editioned and crossedition triggers, editioning views, the event triggers, restore, the row-level security helpers and the tools are C functions and procedures. No PL/pgSQL or SQL function bodies remain. Fixed queries keep a prepared plan per call site.
 - **Hooks** (two existing PostgreSQL hooks, on by default, `ebr.hooks`):
   - `DROP TRIGGER t ON tab` and `ALTER TABLE tab ENABLE / DISABLE TRIGGER t` work with the trigger's own name, for the session's edition.
   - `ALTER FUNCTION`, `ALTER VIEW`, `COMMENT ON`, `OWNER TO` and `GRANT` / `REVOKE` on an object inherited from a parent edition first give the current edition its own copy, as Oracle does.
@@ -178,6 +179,18 @@ Benchmark: `bench/trigger_dispatch.sql` (it also checks how many trigger bodies 
 | Bulk insert, 5 versions on the table | | | 0.32 µs |
 | Single-row inserts | 2.76 µs | 3.34 µs | 0.57 µs |
 
+Benchmark: `bench/editioning_logic.sql` (the editioning operations themselves). C compared with the earlier PL/pgSQL implementation, median of 3 runs:
+
+| Operation | PL/pgSQL | C |
+|---|---|---|
+| `ebr.current_edition()` | 2.1 µs | 1.9 µs |
+| `ebr.sys_context('USERENV', ...)` | 3.0 µs | 2.6 µs |
+| `CALL ebr.set_edition(...)` | 361 µs | 121 µs |
+| `CREATE FUNCTION` (new version in a child edition) | 575 µs | 400 µs |
+| `CREATE VIEW` (new version in a child edition) | 567 µs | 489 µs |
+| `create_edition` + `drop_edition` | 1,836 µs | 1,215 µs |
+| Query with 3 schema-qualified editioned references | 5.4 µs | 5.2 µs |
+
 ## Backup and restore
 
 ```sh
@@ -209,8 +222,8 @@ DROP EXTENSION pg_ebr;
 
 | Path | Contents |
 |---|---|
-| `extension/` | `pg_ebr.control`, `Makefile` (PGXS), `pg_ebr.c` (C library), `src/*.sql` (assembled into the install script) |
+| `extension/` | `pg_ebr.control`, `Makefile` (PGXS), `pg_ebr.c` (dispatch and hooks), `ebr_common.c/.h` (shared helpers), `ebr_editions.c` (editions and sessions), `ebr_objects.c` (editioned objects and dependents), `ebr_triggers.c` (triggers and editioning views), `ebr_ddl.c` (event triggers, restore, security helpers, tools), `src/*.sql` (assembled into the install script) |
 | `extension/test/` | pg_regress tests (`sql/`, `expected/`), shared test set-up (`reset.sql`), dump / restore scenario (`dump/`) |
 | `scripts/` | `build_and_test.sh`, `accept.sh`, `test_dump_restore.sh` |
-| `bench/` | Trigger dispatch benchmark |
+| `bench/` | Benchmarks: trigger dispatch, editioning operations |
 | `Design.md` | Design and implementation notes |
