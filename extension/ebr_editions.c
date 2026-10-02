@@ -477,7 +477,7 @@ ebr_enable_editions(PG_FUNCTION_ARGS)
 			(void) create_layer(schema, ed);
 	}
 	/* ORA-38819: existing non-editioned objects must not depend on now editioned ones */
-	bad = ebr_qtext("SELECT ebr._first_violation($1::name)", 1, schema);
+	bad = ebr_first_violation(schema);
 	if (bad != NULL && !force)
 		ebr_raise("42P17", "ORA-38819", "Remove the dependency, exclude that object type with types => ..., or use force => true.",
 				  "cannot enable editions for schema \"%s\": %s", schema, bad);

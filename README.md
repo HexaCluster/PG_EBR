@@ -5,7 +5,7 @@
 pg_ebr lets several versions of an application's database code (views, functions, procedures, types and triggers) live side by side in one database. Each session chooses its *edition*. Tables stay shared, and crossedition triggers keep old and new column layouts in step while both application versions run. This is the Oracle technique for online application upgrades, and pg_ebr brings it to PostgreSQL:
 
 - no changes to PostgreSQL source code; only hooks and extension APIs that PostgreSQL already provides;
-- a C library (`pg_ebr.so`) for the per-row hot path, the hooks and, step by step, all of the editioning logic (editions, sessions and defaults are C today; the rest is PL/pgSQL being ported);
+- a C library (`pg_ebr.so`) for the per-row hot path, the hooks and, step by step, all of the editioning logic (editions and editioned objects are C today; triggers, editioning views and event triggers are PL/pgSQL being ported);
 - standard `CREATE EXTENSION pg_ebr`.
 
 > **Status:** version 0.1.0, experimental. Built and tested on PostgreSQL 18.6. The Oracle reference behaviour was verified on Oracle Database 23ai Free.
@@ -74,7 +74,7 @@ CREATE EXTENSION pg_ebr;
 
 - **Trigger dispatch.** Every editioned trigger checks, per row, whether it belongs to the session's edition. pg_ebr does this from an in-memory cache: about 0.02 microseconds per row and trigger version on bulk inserts, and 0.6 on single-row statements.
 - **Trigger context that cannot be faked.** The context of crossedition triggers and of a backfill is held inside the library, so a session cannot switch triggers off with a setting.
-- **Editions in C.** Creating, dropping and retiring editions, enabling schemas, `set_edition`, default editions, USE grants and `sys_context` are C functions and procedures. The remaining PL/pgSQL (objects, triggers, editioning views, event triggers) is being ported in stages, with the same tests.
+- **Editioning logic in C.** Editions (create, drop, retire, enable schemas, `set_edition`, defaults, USE grants, `sys_context`) and editioned objects (markers, actualize, per-edition drop, dependency rules, privileges, re-binding of dependents) are C functions and procedures. The remaining PL/pgSQL (triggers, editioning views, event triggers, tools) is being ported in stages, with the same tests.
 - **Hooks** (two existing PostgreSQL hooks, on by default, `ebr.hooks`):
   - `DROP TRIGGER t ON tab` and `ALTER TABLE tab ENABLE / DISABLE TRIGGER t` work with the trigger's own name, for the session's edition.
   - `ALTER FUNCTION`, `ALTER VIEW`, `COMMENT ON`, `OWNER TO` and `GRANT` / `REVOKE` on an object inherited from a parent edition first give the current edition its own copy, as Oracle does.
@@ -210,7 +210,7 @@ DROP EXTENSION pg_ebr;
 
 | Path | Contents |
 |---|---|
-| `extension/` | `pg_ebr.control`, `Makefile` (PGXS), `pg_ebr.c` (dispatch and hooks), `ebr_common.c/.h` (shared helpers), `ebr_editions.c` (editions and sessions), `src/*.sql` (assembled into the install script) |
+| `extension/` | `pg_ebr.control`, `Makefile` (PGXS), `pg_ebr.c` (dispatch and hooks), `ebr_common.c/.h` (shared helpers), `ebr_editions.c` (editions and sessions), `ebr_objects.c` (editioned objects and dependents), `src/*.sql` (assembled into the install script) |
 | `extension/test/` | pg_regress tests (`sql/`, `expected/`), shared test set-up (`reset.sql`), dump / restore scenario (`dump/`) |
 | `scripts/` | `build_and_test.sh`, `accept.sh`, `test_dump_restore.sh` |
 | `bench/` | Trigger dispatch benchmark |
