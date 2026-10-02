@@ -97,6 +97,12 @@ BEGIN
         BEGIN
             CREATE OR REPLACE FUNCTION ebr.trigger_fires(p_version integer) RETURNS boolean
             LANGUAGE c STABLE STRICT AS '$libdir/pg_ebr_native', 'ebr_trigger_fires';
+            -- apply mode held in C (limitation L-19): see ebr.apply_crossedition_trigger
+            IF to_regprocedure('ebr._native_apply(integer, integer, text)') IS NULL THEN
+                CREATE FUNCTION ebr._native_apply(p_version integer, p_batch integer, p_after text) RETURNS text[]
+                LANGUAGE c VOLATILE AS '$libdir/pg_ebr_native', 'ebr_native_apply';
+                ALTER EXTENSION pg_ebr ADD FUNCTION ebr._native_apply(integer, integer, text);
+            END IF;
         EXCEPTION WHEN undefined_file THEN
             PERFORM ebr._raise('58P01', 'the C library pg_ebr_native is not installed', NULL,
                 'Build and install native/ (make && make install), or keep the PL/pgSQL dispatch.');
@@ -105,6 +111,10 @@ BEGIN
     ELSE
         EXECUTE replace(pg_get_functiondef('ebr._trigger_fires_sql(integer)'::regprocedure),
                         'ebr._trigger_fires_sql(', 'ebr.trigger_fires(');
+        IF to_regprocedure('ebr._native_apply(integer, integer, text)') IS NOT NULL THEN
+            ALTER EXTENSION pg_ebr DROP FUNCTION ebr._native_apply(integer, integer, text);
+            DROP FUNCTION ebr._native_apply(integer, integer, text);
+        END IF;
         DELETE FROM ebr.setting WHERE name = 'native_dispatch';
     END IF;
     PERFORM set_config('ebr.internal', coalesce(v_prev, 'off'), true);

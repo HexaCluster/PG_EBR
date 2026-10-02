@@ -161,7 +161,10 @@ Native `CREATE [OR REPLACE] TRIGGER` creates the version for the current edition
 - Every statement that changes `ebr.edition`, `ebr.layer`, `ebr.enabled_schema`, `ebr.setting` or `ebr.trigger_version` touches the small table `ebr.registry_gen`, through a statement trigger.
 - PostgreSQL delivers the resulting relcache invalidation to every backend. The library registers for it with `CacheRegisterRelcacheCallback`, an existing extension API.
 - The session's edition is recomputed only when `search_path` or the current user changes.
-- The crossedition context (`ebr.xt_context`) and the apply mode (`ebr.apply_trigger`) are read on every call.
+- The crossedition context and the apply mode are held in the library (D-026), so a session cannot fake them:
+  - while a crossedition trigger body runs, the existing fmgr hook keeps a context stack (`needs_fmgr_hook` marks the functions of registered crossedition trigger versions);
+  - apply mode is held by `ebr._native_apply`, which builds its own `UPDATE` from the registry and catalogs, runs it with the caller's privileges, and fires only the applied trigger.
+  - The settings `ebr.xt_context` and `ebr.apply_trigger` are used only by the PL/pgSQL dispatch.
 
 **Switching it on and off**
 - `CALL ebr.set_native_dispatch(true)` replaces the body of `ebr.trigger_fires` with the C function and keeps its OID, so existing trigger versions use it at once.
@@ -171,7 +174,7 @@ Native `CREATE [OR REPLACE] TRIGGER` creates the version for the current edition
 **Verification**
 - The full test suite runs with both implementations, with identical expected output.
 - A dedicated test checks that one session's cache follows changes made by another session.
-- On the benchmark the check costs 0.04 to 0.05 microseconds per row and version on bulk inserts, and 0.88 on single-row statements (PL/pgSQL: 12.8 to 18.4).
+- On the benchmark the check costs 0.02 microseconds per row and version on bulk inserts, and 0.53 on single-row statements (PL/pgSQL: 11.9 to 18.4).
 
 ## 7b. Hooks (optional, existing PostgreSQL hooks only)
 
@@ -318,6 +321,7 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | D-023 | Registry writes through row-level security tied to object ownership |
 | D-024 | Hooks opt-in (`ebr.native_hooks`); decisions in SQL helpers, C only routes |
 | D-025 | Qualified-name resolution swaps only root-version references in base schemas, with a shape check |
+| D-026 | With the C dispatch, trigger context is held in the library (fmgr hook, C apply), not in session settings |
 
 ## 12. Limitations
 
@@ -341,7 +345,7 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | L-16 | SESSION_EDITION falls back to the current edition if `set_edition` was never called | Call `ebr.set_edition` once per session |
 | L-17 | The "top-level statement only" rule for switching editions is not enforced | None needed |
 | L-18 | Restore needs `PGOPTIONS='-c ebr.internal=on'` and `CALL ebr.after_restore()` | See the README |
-| L-19 | The context settings (`ebr.apply_trigger`, `ebr.xt_context`, `ebr.internal`) can be set by any session, which can suppress editioned triggers on DML it may run | Planned: keep this context in the C library. Until then, do not use editioned triggers as a security control |
+| L-19 | Pure-SQL mode only: the context settings (`ebr.apply_trigger`, `ebr.xt_context`) can be set by any session, which can suppress editioned triggers on DML it may run | Use the C dispatch, which ignores them (D-026). `ebr.internal` only bypasses pg_ebr's own DDL rules for objects the user may change anyway |
 | L-20 | The hooks need the C library in every session | The SQL behaviour remains the fallback |
 | L-21 | A plan cached before a new version appeared keeps the old version until invalidated or the edition changes | Switch edition or reconnect after a release |
 

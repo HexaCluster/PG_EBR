@@ -11,7 +11,7 @@ DECLARE r record;
 BEGIN
   -- layers and test schemas left by an earlier test file
   FOR r IN SELECT nspname FROM pg_namespace
-           WHERE nspname LIKE '%$%' OR nspname IN ('hr', 'sales', 'other', 'ebr_test', 'ebr_app') LOOP
+           WHERE nspname LIKE '%$%' OR nspname IN ('hr', 'sales', 'other', 'ebr_test', 'ebr_app', 'app') LOOP
     EXECUTE format('DROP SCHEMA %I CASCADE', r.nspname);
   END LOOP;
   EXECUTE format('ALTER DATABASE %I RESET search_path', current_database());
