@@ -37,7 +37,7 @@ How it works, in one paragraph:
 - **Editions:** each edition is a layer of schemas (`app$v2` on top of `app`), and a session's edition is its `search_path`.
 - **Native DDL:** event triggers give native DDL the EBR behaviour. Objects are placed in the right edition, other editions' copies are protected, drops apply per edition, and views that depend on a redefined object are rebound.
 - **Triggers:** trigger versions on the shared tables decide whether they fire through a `WHEN` condition, evaluated by the C library from a cached copy of the registry.
-- **Hooks:** two existing PostgreSQL hooks let native statements use the logical trigger names, copy inherited objects into the edition on `ALTER` / `GRANT`, and make schema-qualified names follow the edition.
+- **Hooks:** two existing PostgreSQL hooks let native statements use the logical trigger names, copy inherited objects into the edition on `ALTER` / `GRANT`, and make schema-qualified names follow the edition. Cached plans are refreshed when a new version appears.
 
 See [Design.md](Design.md) for the full design.
 
@@ -163,6 +163,7 @@ bash scripts/build_and_test.sh 30_triggers     # one test
 | `64` | Hooks: trigger DDL by name, implicit actualization |
 | `65` | Hooks: schema-qualified names follow the edition |
 | `66` | A session cannot switch triggers off through settings |
+| `67` | Cached plans and other sessions pick up a new version or a drop in their edition |
 | `scripts/test_dump_restore.sh` | `pg_dump` then `pg_restore` into a new database; the restored database must behave identically |
 
 A result becomes an expected output only after review, through `scripts/accept.sh <test>`. That script refuses any result containing a failure.

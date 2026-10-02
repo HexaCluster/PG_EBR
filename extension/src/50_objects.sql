@@ -213,11 +213,11 @@ BEGIN
         v_oid := ebr._find_in_layer(m.layer_schema, 'proc', m.object_name, m.argtypes);
     ELSIF m.object_class = 'rel' THEN
         IF m.status = 'invalid' THEN
-            EXECUTE format('CREATE VIEW %I.%I AS SELECT n.invalid FROM ebr._invalid_relation(%L, %L, %L) AS n(invalid)',
-                           m.layer_schema, m.object_name, m.object_name, m.edition_name, m.message);
+            EXECUTE format('CREATE VIEW %I.%I AS SELECT %s FROM ebr._invalid_relation(%L, %L, %L) AS n(invalid)',
+                           m.layer_schema, m.object_name, coalesce(m.result, 'n.invalid'), m.object_name, m.edition_name, m.message);
         ELSE
-            EXECUTE format('CREATE VIEW %I.%I AS SELECT n.nonexistent FROM ebr._nonexistent_relation(%L, %L) AS n(nonexistent)',
-                           m.layer_schema, m.object_name, m.object_name, m.edition_name);
+            EXECUTE format('CREATE VIEW %I.%I AS SELECT %s FROM ebr._nonexistent_relation(%L, %L) AS n(nonexistent)',
+                           m.layer_schema, m.object_name, coalesce(m.result, 'n.nonexistent'), m.object_name, m.edition_name);
         END IF;
         v_oid := ebr._find_in_layer(m.layer_schema, 'rel', m.object_name, '');
     ELSE
@@ -249,10 +249,14 @@ BEGIN
             CASE id.obj_class WHEN 'proc' THEN ebr._obj_kind(p_classid, p_objid) WHEN 'rel' THEN 'view' ELSE 'type' END,
             id.obj_name, id.argtypes,
             CASE WHEN id.obj_class = 'proc' AND ebr._obj_kind(p_classid, p_objid) <> 'procedure'
-                 THEN pg_get_function_result(p_objid) END,
+                 THEN pg_get_function_result(p_objid)
+                 WHEN id.obj_class = 'rel'           -- the view's columns, so queries on it still compile
+                 THEN (SELECT string_agg(format('NULL::%s AS %I', format_type(a.atttypid, a.atttypmod), a.attname), ', ' ORDER BY a.attnum)
+                       FROM pg_attribute a WHERE a.attrelid = p_objid AND a.attnum > 0 AND NOT a.attisdropped) END,
             p_status, p_message)
     RETURNING marker_id INTO v_id;
     PERFORM ebr._create_marker(v_id);
+    PERFORM ebr._invalidate_plans(p_classid, p_objid);      -- cached plans see the drop (L-21)
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
@@ -412,6 +416,7 @@ BEGIN
     ELSE
         PERFORM ebr._add_marker(li.schema_name, v_cur, o.classid, o.objid);
     END IF;
+    PERFORM ebr._flush_plan_invalidations();
 END $$;
 
 -- ---------------------------------------------------------------------------------------------
@@ -530,6 +535,13 @@ BEGIN
     END LOOP;
 END $$;
 
+-- Make every backend re-plan cached plans that used an object version (C, pg_ebr.c; L-21).
+-- Recorded here, sent by _flush_plan_invalidations at the end of pg_ebr's processing.
+CREATE FUNCTION ebr._invalidate_plans(p_classid oid, p_objid oid) RETURNS void
+LANGUAGE c VOLATILE STRICT AS 'MODULE_PATHNAME', 'ebr_invalidate_plans';
+CREATE FUNCTION ebr._flush_plan_invalidations() RETURNS void
+LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_flush_plan_invalidations';
+
 -- Called for a new object in a layer that covers an ancestor version. Dependents are re-bound
 -- by ebr._rebind_dependents (60_dependents.sql).
 CREATE FUNCTION ebr._on_new_version(p_classid oid, p_objid oid) RETURNS void
@@ -538,6 +550,7 @@ DECLARE cv record;
 BEGIN
     SELECT * INTO cv FROM ebr._covered_version(p_classid, p_objid);
     IF cv.objid IS NULL THEN RETURN; END IF;
+    PERFORM ebr._invalidate_plans(p_classid, cv.objid);     -- cached plans re-resolve (L-21)
     PERFORM ebr._copy_acl(p_classid, cv.objid, p_objid);
     -- an actualized editioning view is an editioning view (E08: USER_EDITIONING_VIEWS_AE)
     IF p_classid = 'pg_class'::regclass AND to_regclass('ebr.editioning_view') IS NOT NULL

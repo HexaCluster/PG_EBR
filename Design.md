@@ -104,7 +104,7 @@ When pg_ebr runs DDL of its own, it sets the transaction-local flag `ebr.interna
 | Dropped object | Marker | What a user sees |
 |---|---|---|
 | Function or procedure | Same signature, body raises | `function f() does not exist` (SQLSTATE 42883) |
-| View | View over a set-returning function that raises | `relation "v" does not exist` (42P01) |
+| View | View with the same columns, over a set-returning function that raises | `relation "v" does not exist` (42P01) |
 | Type | Shell type | `type "t" is only a shell` (42704, L-04) |
 
 - Markers are recorded in `ebr.nonexistent`.
@@ -193,6 +193,8 @@ With `ebr.hooks = off`, the event triggers underneath stay in force as the safet
 - Explicit layer names (`"app$v2".f()`) are left alone (D-025).
 - Resolutions are cached per session and cleared on any function or relation change.
 - Not covered: types and casts in qualified form (L-01).
+
+**Cached plans (L-21 resolved).** When a new version or a marker covers an object, the covered version is recorded. At the end of pg_ebr's processing, PostgreSQL's ordinary invalidation for it is sent. Every backend then re-plans the cached plans that used it (prepared statements, PL/pgSQL), and the re-plan resolves to the new version. The sending is deferred because PostgreSQL refuses new subtransactions while invalidations are pending.
 
 ## 8. Crossedition triggers and editioning views
 
@@ -342,7 +344,6 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | L-18 | Restore needs `PGOPTIONS='-c ebr.internal=on'` and `CALL ebr.after_restore()` | See the README |
 | L-19 | `ebr.internal` (pg_ebr's own DDL marker) can be set by a session; it only bypasses pg_ebr's DDL placement rules for objects that session may change anyway | None needed: not a security boundary |
 | L-20 | The hooks apply from the first statement only when the library is preloaded | `shared_preload_libraries` (or `session_preload_libraries`) |
-| L-21 | A plan cached before a new version appeared keeps the old version until invalidated or the edition changes | Switch edition or reconnect after a release |
 
 ## 13. How it is built and tested
 

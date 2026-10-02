@@ -1,0 +1,126 @@
+-- L-21: cached plans that resolved an object by search_path pick up a newer version created in
+-- the session's edition (or a drop there) without reconnecting.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE EXTENSION dblink;
+CREATE EXTENSION
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'f base' $$;
+CREATE FUNCTION
+CREATE VIEW v AS SELECT 'v base'::text AS x;
+CREATE VIEW
+CREATE FUNCTION caller() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RETURN f() || ' / ' || (SELECT x FROM v); END $$;
+CREATE FUNCTION
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+-- plans cached while v2 still inherits everything
+PREPARE q AS SELECT f() AS f_now, (SELECT x FROM v) AS v_now;
+PREPARE
+EXECUTE q;
+ f_now  | v_now  
+--------+--------
+ f base | v base
+(1 row)
+
+SELECT ebr_test.eq(caller(), 'f base / v base', 'cached PL/pgSQL plans: inherited versions');
+                      eq                       
+-----------------------------------------------
+ ok: cached PL/pgSQL plans: inherited versions
+(1 row)
+
+-- a new version in the session's own edition
+CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'f v2' $$;
+CREATE FUNCTION
+CREATE OR REPLACE VIEW v AS SELECT 'v v2'::text AS x;
+CREATE VIEW
+EXECUTE q;
+ f_now | v_now 
+-------+-------
+ f v2  | v v2
+(1 row)
+
+SELECT ebr_test.eq(caller(), 'f v2 / v v2', 'cached PL/pgSQL plans follow the new versions');
+                        eq                         
+---------------------------------------------------
+ ok: cached PL/pgSQL plans follow the new versions
+(1 row)
+
+-- another session with a cached plan
+SELECT dblink_connect('other', 'dbname=' || current_database() || ' user=postgres');
+ dblink_connect 
+----------------
+ OK
+(1 row)
+
+SELECT dblink_exec('other', $$CALL ebr.set_edition('v2')$$);
+ dblink_exec 
+-------------
+ CALL
+(1 row)
+
+SELECT * FROM dblink('other', $$SELECT caller()$$) AS r(x text);
+      x      
+-------------
+ f v2 / v v2
+(1 row)
+
+CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'f v2 again' $$;
+CREATE FUNCTION
+SELECT ebr_test.eq((SELECT x FROM dblink('other', $$SELECT caller()$$) AS r(x text)), 'f v2 again / v v2', 'replacing in place: other session follows (PostgreSQL itself)');
+                                eq                                 
+-------------------------------------------------------------------
+ ok: replacing in place: other session follows (PostgreSQL itself)
+(1 row)
+
+CALL ebr.create_edition('v3');
+CALL
+SELECT dblink_exec('other', $$CALL ebr.set_edition('v3')$$);
+ dblink_exec 
+-------------
+ CALL
+(1 row)
+
+SELECT * FROM dblink('other', $$SELECT caller()$$) AS r(x text);
+         x         
+-------------------
+ f v2 again / v v2
+(1 row)
+
+CALL ebr.set_edition('v3');
+CALL
+CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'f v3' $$;
+CREATE FUNCTION
+SELECT ebr_test.eq((SELECT x FROM dblink('other', $$SELECT caller()$$) AS r(x text)), 'f v3 / v v2', 'new version in v3: the other session in v3 follows');
+                           eq                           
+--------------------------------------------------------
+ ok: new version in v3: the other session in v3 follows
+(1 row)
+
+-- a drop in the edition
+CALL ebr.drop_object('view', 'v');
+CALL
+SELECT ebr_test.err($$SELECT caller()$$, '42P01', 'cached plan sees the drop in this edition');
+                                                                      err                                                                       
+------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: cached plan sees the drop in this edition [42P01] relation "v" does not exist | It was dropped in edition v3. Oracle equivalent: ORA-00942
+(1 row)
+
+SELECT dblink_disconnect('other');
+ dblink_disconnect 
+-------------------
+ OK
+(1 row)
+
+DEALLOCATE q;
+DEALLOCATE
+RESET search_path;
+RESET

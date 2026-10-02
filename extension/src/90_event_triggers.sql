@@ -180,6 +180,7 @@ BEGIN
         END IF;
     END LOOP;
     PERFORM ebr._restore_lifted();
+    PERFORM ebr._flush_plan_invalidations();
 END $$;
 
 CREATE FUNCTION ebr._on_sql_drop() RETURNS event_trigger
@@ -255,6 +256,7 @@ BEGIN
                 NULL, 'Switch to that edition with CALL ebr.set_edition(...).');
         END IF;
     END LOOP;
+    PERFORM ebr._flush_plan_invalidations();
 END $$;
 
 CREATE EVENT TRIGGER ebr_ddl_start ON ddl_command_start EXECUTE FUNCTION ebr._on_ddl_start();
