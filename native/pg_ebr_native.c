@@ -1,5 +1,7 @@
 /*
- * pg_ebr_native: C implementation of ebr.trigger_fires(version_id), the WHEN condition of every
+ * pg_ebr_native: optional C companion of pg_ebr.
+ *
+ * 1. ebr.trigger_fires(version_id): C implementation of the WHEN condition of every
  * editioned trigger version. Same decision as the PL/pgSQL version (extension/src/70_triggers.sql),
  * computed from a per-backend in-memory copy of the trigger registry and edition tree.
  *
@@ -12,13 +14,45 @@
  *   - session edition: recomputed when search_path or the current user changes (the PL/pgSQL
  *     version derives it from current_schemas(), which depends on both).
  *   - ebr.xt_context and ebr.apply_trigger are read on every call (cheap GUC lookups).
+ *
+ * 2. A ProcessUtility hook (an existing PostgreSQL hook), active when ebr.native_hooks = on:
+ *   - DROP TRIGGER name ON table and ALTER TABLE ... ENABLE / DISABLE TRIGGER name accept the
+ *     logical trigger name and act on the current edition's version (Oracle E06);
+ *   - ALTER FUNCTION / PROCEDURE, ALTER VIEW, COMMENT ON, ALTER ... OWNER TO and GRANT / REVOKE
+ *     on an inherited editioned object first give the current edition its own copy (Oracle R-12);
+ *     a schema-qualified GRANT / REVOKE on another edition's version is refused.
+ *   The decisions are made by SQL helpers in pg_ebr (97_tools.sql); this file only routes.
+ *
+ * 3. A post_parse_analyze hook (an existing hook), active when ebr.native_hooks = on: references
+ *   to editioned functions, procedures and views that resolved to the root version in a base
+ *   schema (schema-qualified names) are swapped for the version the session's edition sees
+ *   (Oracle R-10). A version with a different shape (columns, result type) is refused.
+ *   Load it for every session with session_preload_libraries or shared_preload_libraries.
  */
 #include "postgres.h"
 
+#include "access/relation.h"
 #include "catalog/namespace.h"
+#include "catalog/objectaddress.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_proc.h"
+#include "catalog/pg_type.h"
+#include "commands/extension.h"
+#include "commands/trigger.h"
 #include "executor/spi.h"
 #include "fmgr.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
+#include "nodes/nodeFuncs.h"
+#include "parser/analyze.h"
+#include "parser/parse_relation.h"
+#include "utils/regproc.h"
+#include "utils/snapmgr.h"
+#include "utils/syscache.h"
+#include "access/htup_details.h"
+#include "parser/parse_func.h"
+#include "parser/parse_type.h"
+#include "tcop/utility.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/inval.h"
@@ -26,6 +60,8 @@
 #include "utils/memutils.h"
 
 PG_MODULE_MAGIC;
+
+void		_PG_init(void);
 
 typedef struct Version
 {
@@ -275,4 +311,586 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 		memo[id] = (best_id == id) ? 1 : 0;
 	}
 	PG_RETURN_BOOL(memo[id] == 1);
+}
+
+
+/* -------------------------------------------------------------------------------------------
+ * ProcessUtility hook
+ * -----------------------------------------------------------------------------------------*/
+
+static ProcessUtility_hook_type prev_ProcessUtility = NULL;
+static bool native_hooks = false;
+
+static bool
+hooks_active(void)
+{
+	const char *internal;
+
+	/* never while an extension script runs (pg_ebr's own install or update included) */
+	if (!native_hooks || !IsTransactionState() || creating_extension)
+		return false;
+	if (!OidIsValid(get_extension_oid("pg_ebr", true)))
+		return false;
+	/* pg_ebr's own DDL is never routed */
+	internal = GetConfigOption("ebr.internal", true, false);
+	if (internal != NULL && strcmp(internal, "on") == 0)
+		return false;
+	return true;
+}
+
+/* Run one SQL statement with up to two arguments; returns the first column of the first row as
+ * a string allocated in the caller's memory context, or NULL. */
+static char *
+spi_value(const char *sql, int nargs, Oid *types, Datum *values)
+{
+	MemoryContext caller = CurrentMemoryContext;
+	char	   *result = NULL;
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "pg_ebr_native: SPI_connect failed");
+	if (SPI_execute_with_args(sql, nargs, types, values, NULL, false, 1) < 0)
+		elog(ERROR, "pg_ebr_native: SPI failed: %s", sql);
+	if (SPI_processed > 0 && SPI_tuptable != NULL)
+	{
+		char	   *v = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+
+		if (v != NULL)
+			result = MemoryContextStrdup(caller, v);
+	}
+	SPI_finish();
+	return result;
+}
+
+static void
+actualize_if_inherited(Oid classid, Oid objid)
+{
+	Oid			types[2] = {OIDOID, OIDOID};
+	Datum		values[2] = {ObjectIdGetDatum(classid), ObjectIdGetDatum(objid)};
+
+	if (OidIsValid(objid))
+		(void) spi_value("SELECT ebr._actualize_if_inherited($1, $2)", 2, types, values);
+}
+
+static void
+guard_qualified_change(Oid classid, Oid objid)
+{
+	Oid			types[2] = {OIDOID, OIDOID};
+	Datum		values[2] = {ObjectIdGetDatum(classid), ObjectIdGetDatum(objid)};
+
+	if (OidIsValid(objid))
+		(void) spi_value("SELECT ebr._guard_qualified_change($1, $2)", 2, types, values);
+}
+
+static bool
+registered_trigger(Oid relid, const char *name)
+{
+	Oid			types[2] = {OIDOID, NAMEOID};
+	Datum		values[2] = {ObjectIdGetDatum(relid), CStringGetDatum(name)};
+	char	   *r = spi_value("SELECT ebr._is_registered_trigger($1::regclass, $2)", 2, types, values);
+
+	return r != NULL && strcmp(r, "t") == 0;
+}
+
+/* DROP TRIGGER name ON table [, ...] with logical names. Returns true when handled here. */
+static bool
+handle_drop_trigger(DropStmt *stmt)
+{
+	ListCell   *lc;
+	bool		any_logical = false;
+
+	foreach(lc, stmt->objects)
+	{
+		List	   *names = (List *) lfirst(lc);
+		char	   *trig = strVal(llast(names));
+		RangeVar   *rv = makeRangeVarFromNameList(list_copy_head(names, list_length(names) - 1));
+		Oid			relid = RangeVarGetRelid(rv, NoLock, true);
+
+		if (OidIsValid(relid) && !OidIsValid(get_trigger_oid(relid, trig, true)) && registered_trigger(relid, trig))
+			any_logical = true;
+	}
+	if (!any_logical)
+		return false;
+
+	foreach(lc, stmt->objects)
+	{
+		List	   *names = (List *) lfirst(lc);
+		char	   *trig = strVal(llast(names));
+		RangeVar   *rv = makeRangeVarFromNameList(list_copy_head(names, list_length(names) - 1));
+		Oid			relid = RangeVarGetRelid(rv, NoLock, stmt->missing_ok);
+		Oid			types[2] = {OIDOID, NAMEOID};
+		Datum		values[2];
+		char	   *visible;
+
+		if (!OidIsValid(relid))
+		{
+			ereport(NOTICE, (errmsg("relation \"%s\" does not exist, skipping", rv->relname)));
+			continue;
+		}
+		values[0] = ObjectIdGetDatum(relid);
+		values[1] = CStringGetDatum(trig);
+		if (OidIsValid(get_trigger_oid(relid, trig, true)))
+		{
+			/* a physical trigger name: drop it as PostgreSQL would (the event triggers apply) */
+			(void) spi_value(psprintf("DROP TRIGGER %s ON %s", quote_identifier(trig),
+									  quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))),
+							 0, NULL, NULL);
+			continue;
+		}
+		visible = spi_value("SELECT (ebr._visible_trigger($1::regclass, $2)).version_id "
+							"WHERE NOT coalesce((ebr._visible_trigger($1::regclass, $2)).nonexistent, true)",
+							2, types, values);
+		if (visible == NULL)
+		{
+			if (stmt->missing_ok)
+				ereport(NOTICE, (errmsg("trigger \"%s\" for relation \"%s\" does not exist, skipping", trig, get_rel_name(relid))));
+			else
+				ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT),
+								errmsg("trigger \"%s\" for table \"%s\" does not exist in this edition", trig, get_rel_name(relid))));
+			continue;
+		}
+		(void) spi_value("CALL ebr.drop_trigger($2, $1::regclass)", 2, types, values);
+	}
+	return true;
+}
+
+/* ALTER TABLE ... ENABLE / DISABLE TRIGGER name: translate a logical name. Modifies stmt. */
+static void
+route_alter_table(AlterTableStmt *stmt)
+{
+	ListCell   *lc;
+	Oid			relid = RangeVarGetRelid(stmt->relation, NoLock, true);
+
+	if (!OidIsValid(relid))
+		return;
+	if (get_rel_relkind(relid) == RELKIND_VIEW)
+	{
+		actualize_if_inherited(RelationRelationId, relid);
+		return;
+	}
+	foreach(lc, stmt->cmds)
+	{
+		AlterTableCmd *cmd = (AlterTableCmd *) lfirst(lc);
+
+		if ((cmd->subtype == AT_EnableTrig || cmd->subtype == AT_EnableAlwaysTrig ||
+			 cmd->subtype == AT_EnableReplicaTrig || cmd->subtype == AT_DisableTrig) &&
+			cmd->name != NULL && !OidIsValid(get_trigger_oid(relid, cmd->name, true)))
+		{
+			Oid			types[2] = {OIDOID, NAMEOID};
+			Datum		values[2] = {ObjectIdGetDatum(relid), CStringGetDatum(cmd->name)};
+			char	   *phys = spi_value("SELECT ebr._trigger_for_alter($1::regclass, $2)", 2, types, values);
+
+			if (phys != NULL)
+				cmd->name = phys;
+		}
+	}
+}
+
+static bool
+editionable_object_type(ObjectType t)
+{
+	return t == OBJECT_FUNCTION || t == OBJECT_PROCEDURE || t == OBJECT_ROUTINE || t == OBJECT_AGGREGATE ||
+		t == OBJECT_VIEW || t == OBJECT_TYPE || t == OBJECT_DOMAIN;
+}
+
+static void
+actualize_object_reference(ObjectType objtype, Node *object)
+{
+	Relation	rel = NULL;
+	ObjectAddress addr;
+
+	if (!editionable_object_type(objtype) || object == NULL)
+		return;
+	addr = get_object_address(objtype, object, &rel, AccessShareLock, true);
+	if (rel != NULL)
+		relation_close(rel, NoLock);
+	actualize_if_inherited(addr.classId, addr.objectId);
+}
+
+static void
+route_grant(GrantStmt *stmt)
+{
+	ListCell   *lc;
+
+	if (stmt->targtype != ACL_TARGET_OBJECT)
+		return;
+	foreach(lc, stmt->objects)
+	{
+		Node	   *obj = (Node *) lfirst(lc);
+		Oid			classid = InvalidOid;
+		Oid			objid = InvalidOid;
+		bool		qualified = false;
+
+		switch (stmt->objtype)
+		{
+			case OBJECT_FUNCTION:
+			case OBJECT_PROCEDURE:
+			case OBJECT_ROUTINE:
+				{
+					ObjectWithArgs *owa = (ObjectWithArgs *) obj;
+
+					classid = ProcedureRelationId;
+					objid = LookupFuncWithArgs(stmt->objtype, owa, true);
+					qualified = list_length(owa->objname) > 1;
+					break;
+				}
+			case OBJECT_TABLE:
+				{
+					RangeVar   *rv = (RangeVar *) obj;
+
+					classid = RelationRelationId;
+					objid = RangeVarGetRelid(rv, NoLock, true);
+					if (OidIsValid(objid) && get_rel_relkind(objid) != RELKIND_VIEW)
+						objid = InvalidOid;
+					qualified = rv->schemaname != NULL;
+					break;
+				}
+			case OBJECT_TYPE:
+			case OBJECT_DOMAIN:
+				{
+					List	   *names = (List *) obj;
+
+					classid = TypeRelationId;
+					objid = LookupTypeNameOid(NULL, makeTypeNameFromNameList(names), true);
+					qualified = list_length(names) > 1;
+					break;
+				}
+			default:
+				return;
+		}
+		if (!OidIsValid(objid))
+			continue;
+		if (qualified)
+			guard_qualified_change(classid, objid);
+		else
+			actualize_if_inherited(classid, objid);
+	}
+}
+
+static void
+ebr_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree,
+				   ProcessUtilityContext context, ParamListInfo params,
+				   QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
+{
+	if (hooks_active())
+	{
+		Node	   *parsetree;
+
+		if (readOnlyTree)
+		{
+			pstmt = copyObject(pstmt);
+			readOnlyTree = false;
+		}
+		parsetree = pstmt->utilityStmt;
+		switch (nodeTag(parsetree))
+		{
+			case T_DropStmt:
+				if (((DropStmt *) parsetree)->removeType == OBJECT_TRIGGER &&
+					handle_drop_trigger((DropStmt *) parsetree))
+				{
+					if (qc)
+						SetQueryCompletion(qc, CMDTAG_DROP_TRIGGER, 0);
+					return;
+				}
+				break;
+			case T_AlterTableStmt:
+				route_alter_table((AlterTableStmt *) parsetree);
+				break;
+			case T_AlterFunctionStmt:
+				{
+					AlterFunctionStmt *s = (AlterFunctionStmt *) parsetree;
+
+					actualize_object_reference(s->objtype, (Node *) s->func);
+					break;
+				}
+			case T_CommentStmt:
+				{
+					CommentStmt *s = (CommentStmt *) parsetree;
+
+					actualize_object_reference(s->objtype, s->object);
+					break;
+				}
+			case T_AlterOwnerStmt:
+				{
+					AlterOwnerStmt *s = (AlterOwnerStmt *) parsetree;
+
+					actualize_object_reference(s->objectType, s->object);
+					break;
+				}
+			case T_GrantStmt:
+				route_grant((GrantStmt *) parsetree);
+				break;
+			default:
+				break;
+		}
+	}
+	if (prev_ProcessUtility)
+		prev_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+	else
+		standard_ProcessUtility(pstmt, queryString, readOnlyTree, context, params, queryEnv, dest, qc);
+}
+
+/* -------------------------------------------------------------------------------------------
+ * post_parse_analyze hook: schema-qualified references follow the edition
+ * -----------------------------------------------------------------------------------------*/
+
+static post_parse_analyze_hook_type prev_post_parse_analyze = NULL;
+static int	analyze_depth = 0;
+
+typedef struct ResolveEntry
+{
+	Oid			key[2];			/* classid, objid */
+	Oid			visible;
+} ResolveEntry;
+
+static HTAB *resolve_cache = NULL;
+static char *resolve_path = NULL;
+static Oid	resolve_user = InvalidOid;
+static Oid *base_schemas = NULL;
+static int	n_base_schemas = -1;
+
+static void
+resolve_reset(void)
+{
+	if (resolve_cache != NULL)
+	{
+		hash_destroy(resolve_cache);
+		resolve_cache = NULL;
+	}
+	if (resolve_path != NULL)
+	{
+		pfree(resolve_path);
+		resolve_path = NULL;
+	}
+	n_base_schemas = -1;
+}
+
+static void
+resolve_inval_syscache(Datum arg, int cacheid, uint32 hashvalue)
+{
+	resolve_reset();
+}
+
+static void
+resolve_inval_relcache(Datum arg, Oid relid)
+{
+	resolve_reset();
+}
+
+static void
+resolve_prepare(void)
+{
+	const char *path = namespace_search_path ? namespace_search_path : "";
+
+	if (resolve_cache != NULL && resolve_path != NULL && resolve_user == GetUserId() && strcmp(path, resolve_path) == 0)
+		return;
+	resolve_reset();
+	{
+		HASHCTL		ctl;
+
+		memset(&ctl, 0, sizeof(ctl));
+		ctl.keysize = sizeof(Oid) * 2;
+		ctl.entrysize = sizeof(ResolveEntry);
+		ctl.hcxt = TopMemoryContext;
+		resolve_cache = hash_create("pg_ebr_native resolve", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	resolve_path = MemoryContextStrdup(TopMemoryContext, path);
+	resolve_user = GetUserId();
+	{
+		char	   *arr = spi_value("SELECT array_to_string(ebr._base_schema_oids(), ',')", 0, NULL, NULL);
+		char	   *tok;
+		char	   *save = NULL;
+
+		if (base_schemas == NULL)
+			base_schemas = MemoryContextAlloc(TopMemoryContext, sizeof(Oid) * 64);
+		n_base_schemas = 0;
+		if (arr != NULL)
+			for (tok = strtok_r(arr, ",", &save); tok != NULL && n_base_schemas < 64; tok = strtok_r(NULL, ",", &save))
+				base_schemas[n_base_schemas++] = (Oid) strtoul(tok, NULL, 10);
+	}
+}
+
+static bool
+in_base_schema(Oid nsp)
+{
+	for (int i = 0; i < n_base_schemas; i++)
+		if (base_schemas[i] == nsp)
+			return true;
+	return false;
+}
+
+/* The visible version for (classid, objid); InvalidOid when it does not exist in this edition. */
+static Oid
+visible_version(Oid classid, Oid objid)
+{
+	Oid			key[2] = {classid, objid};
+	bool		found;
+	ResolveEntry *e = hash_search(resolve_cache, key, HASH_ENTER, &found);
+
+	if (!found)
+	{
+		Oid			types[2] = {OIDOID, OIDOID};
+		Datum		values[2] = {ObjectIdGetDatum(classid), ObjectIdGetDatum(objid)};
+		char	   *r;
+
+		e->visible = objid;		/* in case the lookup fails */
+		r = spi_value("SELECT ebr._visible_version_oid($1, $2)", 2, types, values);
+		/* the SPI call may have reset the cache through an invalidation */
+		if (resolve_cache == NULL)
+			return r == NULL ? InvalidOid : (Oid) strtoul(r, NULL, 10);
+		e = hash_search(resolve_cache, key, HASH_ENTER, &found);
+		e->visible = r == NULL ? InvalidOid : (Oid) strtoul(r, NULL, 10);
+	}
+	return e->visible;
+}
+
+static Oid
+swap_function(Oid funcid)
+{
+	Oid			nsp = get_func_namespace(funcid);
+	Oid			vis;
+
+	if (!in_base_schema(nsp))
+		return funcid;
+	vis = visible_version(ProcedureRelationId, funcid);
+	if (vis == funcid)
+		return funcid;
+	if (!OidIsValid(vis))
+		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_FUNCTION),
+						errmsg("function %s does not exist in this edition", format_procedure(funcid)),
+						errdetail("It was dropped in the current edition. Oracle equivalent: ORA-00904")));
+	if (get_func_rettype(vis) != get_func_rettype(funcid) || get_func_retset(vis) != get_func_retset(funcid))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+						errmsg("the version of %s in this edition has a different result type", format_procedure(funcid)),
+						errhint("Refer to it without the schema name.")));
+	return vis;
+}
+
+static bool
+same_shape(Oid a, Oid b)
+{
+	Relation	ra = relation_open(a, AccessShareLock);
+	Relation	rb = relation_open(b, AccessShareLock);
+	TupleDesc	da = RelationGetDescr(ra);
+	TupleDesc	db = RelationGetDescr(rb);
+	bool		same = da->natts == db->natts;
+
+	for (int i = 0; same && i < da->natts; i++)
+	{
+		Form_pg_attribute x = TupleDescAttr(da, i);
+		Form_pg_attribute y = TupleDescAttr(db, i);
+
+		same = x->attisdropped == y->attisdropped && x->atttypid == y->atttypid &&
+			strcmp(NameStr(x->attname), NameStr(y->attname)) == 0;
+	}
+	relation_close(rb, AccessShareLock);
+	relation_close(ra, AccessShareLock);
+	return same;
+}
+
+static bool resolve_walker(Node *node, void *context);
+
+static void
+resolve_query(Query *query)
+{
+	ListCell   *lc;
+
+	foreach(lc, query->rtable)
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+		Oid			vis;
+
+		if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_VIEW || !in_base_schema(get_rel_namespace(rte->relid)))
+			continue;
+		vis = visible_version(RelationRelationId, rte->relid);
+		if (vis == rte->relid)
+			continue;
+		if (!OidIsValid(vis))
+			ereport(ERROR, (errcode(ERRCODE_UNDEFINED_TABLE),
+							errmsg("relation \"%s.%s\" does not exist in this edition",
+								   get_namespace_name(get_rel_namespace(rte->relid)), get_rel_name(rte->relid)),
+							errdetail("It was dropped in the current edition. Oracle equivalent: ORA-00942")));
+		if (!same_shape(rte->relid, vis))
+			ereport(ERROR, (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+							errmsg("the version of view %s.%s in this edition has different columns",
+								   get_namespace_name(get_rel_namespace(rte->relid)), get_rel_name(rte->relid)),
+							errhint("Refer to it without the schema name.")));
+		if (rte->perminfoindex != 0)
+			getRTEPermissionInfo(query->rteperminfos, rte)->relid = vis;
+		rte->relid = vis;
+	}
+	if (query->commandType == CMD_UTILITY && query->utilityStmt != NULL && IsA(query->utilityStmt, CallStmt))
+		(void) resolve_walker((Node *) ((CallStmt *) query->utilityStmt)->funcexpr, NULL);
+	(void) query_tree_walker(query, resolve_walker, NULL, 0);
+}
+
+static bool
+resolve_walker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Query))
+	{
+		resolve_query((Query *) node);
+		return false;
+	}
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr   *f = (FuncExpr *) node;
+
+		f->funcid = swap_function(f->funcid);
+	}
+	return expression_tree_walker(node, resolve_walker, context);
+}
+
+static void
+ebr_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
+{
+	bool		pushed = false;
+
+	if (prev_post_parse_analyze)
+		prev_post_parse_analyze(pstate, query, jstate);
+
+	if (analyze_depth > 0 || !hooks_active())
+		return;
+	/* only statements that can name functions and views: DML, SELECT and CALL */
+	if (query->commandType == CMD_UTILITY &&
+		(query->utilityStmt == NULL || !IsA(query->utilityStmt, CallStmt)))
+		return;
+	analyze_depth++;
+	PG_TRY();
+	{
+		/* parse analysis may run before the statement's snapshot exists */
+		if (!ActiveSnapshotSet())
+		{
+			PushActiveSnapshot(GetTransactionSnapshot());
+			pushed = true;
+		}
+		resolve_prepare();
+		if (n_base_schemas > 0)
+			resolve_query(query);
+		if (pushed)
+		{
+			PopActiveSnapshot();
+			pushed = false;
+		}
+	}
+	PG_FINALLY();
+	{
+		analyze_depth--;
+	}
+	PG_END_TRY();
+}
+
+void
+_PG_init(void)
+{
+	DefineCustomBoolVariable("ebr.native_hooks",
+							 "Route DDL through pg_ebr's ProcessUtility hook (logical trigger names, implicit actualization).",
+							 NULL, &native_hooks, false, PGC_SUSET, 0, NULL, NULL, NULL);
+	prev_ProcessUtility = ProcessUtility_hook;
+	ProcessUtility_hook = ebr_ProcessUtility;
+	prev_post_parse_analyze = post_parse_analyze_hook;
+	post_parse_analyze_hook = ebr_post_parse_analyze;
+	CacheRegisterSyscacheCallback(PROCOID, resolve_inval_syscache, (Datum) 0);
+	CacheRegisterRelcacheCallback(resolve_inval_relcache, (Datum) 0);
 }

@@ -1,0 +1,139 @@
+-- Editioned DDL by an ordinary schema owner (not a superuser), and no tampering with the
+-- registry by other roles.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA app AUTHORIZATION regress_ebr_dev;
+CREATE SCHEMA
+CALL ebr.enable_editions('app');
+CALL
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.grant_use('v2', 'regress_ebr_dev');
+CALL
+SET ROLE regress_ebr_dev;
+SET
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE TABLE emp_ (id int PRIMARY KEY, phone text, cc text);
+CREATE TABLE
+CREATE TABLE log_ (msg text);
+CREATE TABLE
+CALL ebr.create_editioning_view($$CREATE VIEW emp AS SELECT id, phone FROM emp_$$);
+CALL
+CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'base' $$;
+CREATE FUNCTION
+CREATE FUNCTION g() RETURNS text LANGUAGE sql AS $$ SELECT 'g' $$;
+CREATE FUNCTION
+CREATE VIEW dir AS SELECT f() AS x;
+CREATE VIEW
+CREATE FUNCTION audit_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log_ VALUES ('audit base ' || NEW.id); RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE TRIGGER audit AFTER INSERT ON emp_ FOR EACH ROW EXECUTE FUNCTION audit_fn();
+CREATE TRIGGER
+INSERT INTO emp VALUES (1, '011.44.1');
+INSERT 0 1
+SELECT ebr_test.eq((SELECT string_agg(msg, ',') FROM log_), 'audit base 1', 'owner: trigger version created and fires');
+                      eq                      
+----------------------------------------------
+ ok: owner: trigger version created and fires
+(1 row)
+
+CALL ebr.set_edition('v2');
+CALL
+CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'v2' $$;
+CREATE FUNCTION
+SELECT ebr_test.eq((SELECT x FROM dir), 'v2', 'owner: dependent view rebound');
+                eq                 
+-----------------------------------
+ ok: owner: dependent view rebound
+(1 row)
+
+CREATE OR REPLACE FUNCTION audit_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log_ VALUES ('audit v2 ' || NEW.id); RETURN NEW; END $$;
+CREATE FUNCTION
+CALL ebr.drop_object('function', 'g()');
+CALL
+SELECT ebr_test.err($$SELECT g()$$, '42883', 'owner: per-edition drop');
+                                                             err                                                              
+------------------------------------------------------------------------------------------------------------------------------
+ ok: owner: per-edition drop [42883] function g() does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00904
+(1 row)
+
+CALL ebr.create_editioning_view($$CREATE OR REPLACE VIEW emp AS SELECT id, cc FROM emp_$$);
+CALL
+CREATE FUNCTION fwd_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.cc := split_part(NEW.phone, '.', 2); RETURN NEW; END $$;
+CREATE FUNCTION
+CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER fwd BEFORE INSERT OR UPDATE ON emp_ FOR EACH ROW EXECUTE FUNCTION fwd_fn()$$);
+CALL
+CALL ebr.apply_crossedition_trigger('emp_', 'fwd');
+NOTICE:  crossedition trigger fwd applied to 1 rows of emp_
+CALL
+SELECT ebr_test.eq((SELECT cc FROM emp WHERE id = 1), '44', 'owner: crossedition trigger applied');
+                   eq                    
+-----------------------------------------
+ ok: owner: crossedition trigger applied
+(1 row)
+
+CALL ebr.set_trigger_enabled('audit', 'emp_', false);
+CALL
+CALL ebr.set_trigger_enabled('audit', 'emp_', true);
+CALL
+CALL ebr.actualize('view', 'dir');
+NOTICE:  view dir is already actual in edition v2
+CALL
+CALL ebr.drop_trigger('fwd', 'emp_');
+CALL
+CREATE TRIGGER extra AFTER INSERT ON emp_ FOR EACH ROW EXECUTE FUNCTION audit_fn();
+CREATE TRIGGER
+DROP TRIGGER "extra$v2" ON emp_;
+DROP TRIGGER
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.triggers_ae WHERE table_name = 'emp_')::int, 3, 'owner: registry kept in step (audit x2, fwd dropped marker)');
+                               eq                                
+-----------------------------------------------------------------
+ ok: owner: registry kept in step (audit x2, fwd dropped marker)
+(1 row)
+
+RESET ROLE;
+RESET
+-- another role cannot tamper with the registry rows of objects it does not own
+GRANT USAGE ON SCHEMA app TO regress_ebr_app;
+GRANT
+SET ROLE regress_ebr_app;
+SET
+SELECT ebr_test.err($$INSERT INTO ebr.trigger_version (table_oid, schema_name, table_name, trigger_name, edition_name) VALUES ('app.emp_', 'app', 'emp_', 'x', 'v2')$$, '42501', 'other role: insert refused');
+                                                      err                                                      
+---------------------------------------------------------------------------------------------------------------
+ ok: other role: insert refused [42501] new row violates row-level security policy for table "trigger_version"
+(1 row)
+
+UPDATE ebr.trigger_version SET nonexistent = true;
+UPDATE 0
+DELETE FROM ebr.trigger_version;
+DELETE 0
+DELETE FROM ebr.nonexistent;
+DELETE 0
+DELETE FROM ebr.editioning_view;
+DELETE 0
+RESET ROLE;
+RESET
+SELECT ebr_test.eq((SELECT count(*) FILTER (WHERE NOT nonexistent) FROM ebr.trigger_version)::int, 2, 'other role: updates and deletes did not touch the registry');
+                               eq                               
+----------------------------------------------------------------
+ ok: other role: updates and deletes did not touch the registry
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.nonexistent)::int, 1, 'other role: markers untouched');
+                eq                 
+-----------------------------------
+ ok: other role: markers untouched
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.editioning_view)::int, 2, 'other role: editioning views untouched');
+                     eq                     
+--------------------------------------------
+ ok: other role: editioning views untouched
+(1 row)
+
+RESET search_path;
+RESET

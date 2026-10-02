@@ -34,6 +34,13 @@ LOG="$LOGDIR/run_$STAMP.log"
     echo "== same suite with the C dispatch (pg_ebr_native)"
     PGOPTIONS='-c ebr.test_native=on' make -s installcheck || { rc=1; echo "== regression.diffs (native)"; cat test/out/regression.diffs; }
   fi
+  if [ $rc -eq 0 ] && [ $# -eq 0 ] && [ -d "$HERE/native" ]; then
+    # 12_inherited asserts the refusals that the hooks replace with implicit actualization
+    echo "== same suite with the C dispatch and the hooks on in every session (except 12_inherited)"
+    HOOKS_TESTS=$(ls test/sql/[0-9]*.sql | xargs -n1 basename | sed 's/\.sql$//' | grep -v '^12_inherited$' | tr '\n' ' ')
+    PGOPTIONS='-c ebr.test_native=on -c session_preload_libraries=pg_ebr_native -c ebr.native_hooks=on' \
+      make -s installcheck REGRESS="$HOOKS_TESTS" || { rc=1; echo "== regression.diffs (hooks)"; cat test/out/regression.diffs; }
+  fi
   if [ $# -eq 0 ]; then
     echo "== dump / restore (NFR-02)"
     bash "$(dirname "$LOGDIR")/test_dump_restore.sh" 2>&1 | grep -vE 'does not exist, skipping|circular foreign-key|detail: edition|hint: (You might|Consider)'
