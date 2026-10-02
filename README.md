@@ -30,9 +30,12 @@ Oracle applications that use EBR depend on editions for zero-downtime releases: 
 | `CREATE EDITIONING VIEW` | `CALL ebr.create_editioning_view($$CREATE VIEW ...$$)` |
 | Triggers on an editioning view | Native `CREATE TRIGGER ... ON <view> FOR EACH ROW`. Fires only for DML through the view and sees the view's columns |
 | Forward / reverse crossedition triggers | `CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER ...$$)` |
+| `FOLLOWS` / `PRECEDES` | `CALL ebr.create_trigger($$CREATE TRIGGER ...$$, follows => 'other')`; crossedition: `follows =>` (forward) or `precedes =>` (reverse) on `create_crossedition_trigger` |
+| `CREATE NONEDITIONABLE FUNCTION / PROCEDURE / VIEW / TYPE / TRIGGER` | `CALL ebr.create_noneditionable($$CREATE FUNCTION ...$$)`: one object for every edition |
+| `ALTER ... EDITIONABLE / NONEDITIONABLE` | `CALL ebr.alter_editionable('function', 'f()', false)`, before the schema is enabled (ORA-38825 after) |
 | `DBMS_SQL.PARSE(... apply_crossedition_trigger)` | `CALL ebr.apply_crossedition_trigger('table', 'trigger' [, batch_size => n])` |
 | `DROP EDITION` (leaf), retire the root | `CALL ebr.drop_edition('v2' [, cascade => true])` |
-| `DBA_EDITIONS`, `DBA_OBJECTS_AE`, `DBA_EDITIONING_VIEWS`, `SYS_CONTEXT` | `ebr.editions`, `ebr.objects_ae`, `ebr.objects`, `ebr.triggers_ae`, `ebr.editioning_views`, `ebr.sys_context()` |
+| `DBA_EDITIONS`, `DBA_OBJECTS_AE`, `DBA_EDITIONING_VIEWS`, `DBA_TRIGGER_ORDERING`, `SYS_CONTEXT` | `ebr.editions`, `ebr.objects_ae`, `ebr.objects`, `ebr.noneditionable_objects`, `ebr.triggers_ae`, `ebr.trigger_ordering`, `ebr.editioning_views`, `ebr.sys_context()` |
 
 How it works, in one paragraph:
 - **Editions:** each edition is a layer of schemas (`app$v2` on top of `app`), and a session's edition is its `search_path`.
@@ -155,11 +158,13 @@ bash scripts/build_and_test.sh 30_triggers     # one test
 | `14` | Explicit actualization of views, functions, procedures and types |
 | `15` | Privileges carried over to a new version |
 | `16` | Shared objects may not depend on editioned ones (ORA-38818) |
+| `17` | NONEDITIONABLE objects: one object for every edition; flag fixed once the schema is enabled (ORA-38825) |
 | `20` | Re-binding of dependent views and SQL-standard functions |
 | `30` | Editioned triggers |
 | `40` | Editioning views |
 | `41` | Crossedition triggers and applying them to existing rows |
 | `42` | Row triggers on editioning views: view columns, only for DML through the view, per edition |
+| `43` | `FOLLOWS` / `PRECEDES`: firing order, Oracle's refusals (ORA-25022, ORA-25024, ORA-25025), per edition |
 | `50` | The full Oracle upgrade scenario, replayed with concurrent sessions |
 | `60` | Lint |
 | `61` | Uninstall |
@@ -214,7 +219,8 @@ DROP EXTENSION pg_ebr;
 - Schema-qualified references follow the edition for functions, procedures and views; types and casts not yet.
 - Not available on managed PostgreSQL services (custom C extensions required).
 - Row triggers on editioning views cannot have `WHEN` conditions, be constraint triggers or use transition tables.
-- No `FOLLOWS` / `PRECEDES` trigger clauses, and no per-object `NONEDITIONABLE`.
+- `FOLLOWS` / `PRECEDES` are fixed when the following trigger is created. If the target is later redefined with a different order in a child edition, redefine the follower there too.
+- A NONEDITIONABLE object is replaced with its schema-qualified name from a child edition (`CREATE OR REPLACE FUNCTION app.f() ...`).
 - Dropping a column that old-edition views still use needs `CASCADE`. Retire the old edition first.
 - No packages, synonyms or libraries (PostgreSQL has no such objects).
 

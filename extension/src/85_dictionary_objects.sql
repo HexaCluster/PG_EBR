@@ -28,7 +28,10 @@ SELECT o.schema_name AS owner,
        CASE WHEN m.status = 'invalid' THEN 'INVALID' ELSE 'VALID' END AS status
 FROM o
 JOIN ebr.enabled_schema s ON s.schema_name = o.schema_name AND o.type_class = ANY (s.editionable_types)
+LEFT JOIN ebr.noneditionable ne ON ne.schema_name = o.schema_name AND ne.object_name = o.object_name AND ne.argtypes = o.argtypes
+     AND ne.object_class = CASE o.classid WHEN 'pg_proc'::regclass THEN 'proc' WHEN 'pg_class'::regclass THEN 'rel' ELSE 'type' END
 LEFT JOIN ebr.nonexistent m ON m.objid = o.objid AND ebr._class_oid(m.object_class) = o.classid
+WHERE ne.object_name IS NULL
 UNION ALL
 SELECT tv.schema_name, tv.trigger_name,
        CASE WHEN tv.nonexistent THEN 'NON-EXISTENT' ELSE 'TRIGGER' END,
@@ -48,6 +51,13 @@ FROM (
 WHERE object_type <> 'NON-EXISTENT';
 
 GRANT SELECT ON ebr.objects_ae, ebr.objects TO PUBLIC;
+
+-- NONEDITIONABLE objects (USER_OBJECTS.EDITIONABLE = 'N').
+CREATE VIEW ebr.noneditionable_objects AS
+SELECT schema_name AS owner, object_name, object_kind AS object_type, argtypes AS arguments, table_name
+FROM ebr.noneditionable;
+
+GRANT SELECT ON ebr.noneditionable_objects TO PUBLIC;
 
 -- DBA_EDITIONING_VIEWS: the editioning views visible in the current edition.
 CREATE VIEW ebr.editioning_views AS

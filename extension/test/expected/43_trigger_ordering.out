@@ -1,0 +1,220 @@
+-- TRG-07: FOLLOWS / PRECEDES (Oracle R-26, E09 9.3). Regular and forward triggers may FOLLOW
+-- triggers of their own kind, reverse triggers may PRECEDE reverse triggers; anything else is
+-- refused as in Oracle (ORA-25025, ORA-25024, ORA-25022).
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE TABLE t (id int PRIMARY KEY, a int, b int);
+CREATE TABLE
+CREATE TABLE log (seq serial, msg text);
+CREATE TABLE
+-- every trigger logs its own label (first argument)
+CREATE FUNCTION lg() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO log (msg) VALUES (format('%s:%s', TG_ARGV[0], NEW.id)); RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE FUNCTION ebr_test.order_of(p_id int) RETURNS text LANGUAGE sql AS $$
+  SELECT coalesce(string_agg(split_part(msg, ':', 1), ' ' ORDER BY seq), '') FROM hr.log WHERE split_part(msg, ':', 2) = p_id::text $$;
+CREATE FUNCTION
+-- regular triggers fire in name order; FOLLOWS puts a trigger after another one
+CREATE TRIGGER alpha BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg('alpha');
+CREATE TRIGGER
+CREATE TRIGGER zeta BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg('zeta');
+CREATE TRIGGER
+CALL ebr.create_trigger($$CREATE TRIGGER aaa BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg('aaa')$$, follows => 'zeta');
+CALL
+CALL ebr.create_trigger($$CREATE TRIGGER beta BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg('beta')$$, follows => 'aaa');
+CALL
+CALL ebr.create_trigger($$CREATE TRIGGER abc BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg('abc')$$, follows => 'alpha, zeta');
+CALL
+INSERT INTO t (id) VALUES (1);
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.order_of(1), 'alpha zeta aaa beta abc', 'FOLLOWS: after its target, chains and lists honoured');
+                            eq                            
+----------------------------------------------------------
+ ok: FOLLOWS: after its target, chains and lists honoured
+(1 row)
+
+-- refused combinations and unknown targets
+SELECT ebr_test.err($$CALL ebr.create_trigger('CREATE TRIGGER r1 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg(''r1'')', precedes => 'alpha')$$, '42601', 'regular trigger with PRECEDES (ORA-25025)', 'PRECEDES');
+                                                         err                                                         
+---------------------------------------------------------------------------------------------------------------------
+ ok: regular trigger with PRECEDES (ORA-25025) [42601] cannot specify PRECEDES clause | Oracle equivalent: ORA-25025
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_trigger('CREATE TRIGGER r2 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg(''r2'')', follows => 'nope')$$, '42704', 'FOLLOWS an unknown trigger (ORA-04080)', 'does not exist');
+                                                                 err                                                                 
+-------------------------------------------------------------------------------------------------------------------------------------
+ ok: FOLLOWS an unknown trigger (ORA-04080) [42704] trigger "nope" does not exist in edition ora$base | Oracle equivalent: ORA-04080
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_trigger('CREATE TRIGGER r3 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg(''r3'')', follows => 'alpha', precedes => 'zeta')$$, '42601', 'FOLLOWS and PRECEDES together', 'both');
+                                            err                                            
+-------------------------------------------------------------------------------------------
+ ok: FOLLOWS and PRECEDES together [42601] a trigger cannot have both FOLLOWS and PRECEDES
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_trigger('CREATE VIEW x AS SELECT 1')$$, '22023', 'create_trigger expects CREATE TRIGGER');
+                                                       err                                                        
+------------------------------------------------------------------------------------------------------------------
+ ok: create_trigger expects CREATE TRIGGER [22023] create_trigger expects a CREATE [OR REPLACE] TRIGGER statement
+(1 row)
+
+SELECT count(*) AS leftover_triggers FROM pg_trigger WHERE tgrelid = 'hr.t'::regclass AND tgname LIKE 'r_$%';
+ leftover_triggers 
+-------------------
+                 0
+(1 row)
+
+-- crossedition triggers in c1 and c2
+CALL ebr.create_edition('c1');
+CALL
+CALL ebr.create_edition('c2');
+CALL
+CALL ebr.set_edition('c1');
+CALL
+CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER fwd_z BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg('fwd_z')$$);
+CALL
+CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER fwd_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg('fwd_a')$$, follows => 'fwd_z');
+CALL
+CALL ebr.create_crossedition_trigger('reverse', $$CREATE TRIGGER rev_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg('rev_a')$$);
+CALL
+CALL ebr.create_crossedition_trigger('reverse', $$CREATE TRIGGER rev_z BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg('rev_z')$$, precedes => 'rev_a');
+CALL
+SELECT ebr_test.err($$CALL ebr.create_crossedition_trigger('forward', 'CREATE TRIGGER f9 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg(''f9'')', precedes => 'fwd_z')$$, '42601', 'forward trigger with PRECEDES (ORA-25025)', 'PRECEDES');
+                                                         err                                                         
+---------------------------------------------------------------------------------------------------------------------
+ ok: forward trigger with PRECEDES (ORA-25025) [42601] cannot specify PRECEDES clause | Oracle equivalent: ORA-25025
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_crossedition_trigger('reverse', 'CREATE TRIGGER r9 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg(''r9'')', follows => 'rev_a')$$, '42601', 'reverse trigger with FOLLOWS (ORA-25024)', 'FOLLOWS');
+                                                                      err                                                                      
+-----------------------------------------------------------------------------------------------------------------------------------------------
+ ok: reverse trigger with FOLLOWS (ORA-25024) [42601] cannot specify FOLLOWS for a REVERSE CROSSEDITION trigger | Oracle equivalent: ORA-25024
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_crossedition_trigger('forward', 'CREATE TRIGGER f8 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg(''f8'')', follows => 'alpha')$$, '42809', 'forward FOLLOWS regular (ORA-25022)', 'different type');
+                                                                              err                                                                               
+----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: forward FOLLOWS regular (ORA-25022) [42809] cannot reference a trigger of a different type: alpha is regular, f8 is forward | Oracle equivalent: ORA-25022
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_crossedition_trigger('reverse', 'CREATE TRIGGER r8 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg(''r8'')', precedes => 'zeta')$$, '42809', 'reverse PRECEDES regular (ORA-25022)', 'different type');
+                                                                              err                                                                               
+----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: reverse PRECEDES regular (ORA-25022) [42809] cannot reference a trigger of a different type: zeta is regular, r8 is reverse | Oracle equivalent: ORA-25022
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_trigger('CREATE TRIGGER r7 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg(''r7'')', follows => 'fwd_z')$$, '42809', 'regular FOLLOWS forward (ORA-25022)', 'different type');
+                                                                              err                                                                               
+----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: regular FOLLOWS forward (ORA-25022) [42809] cannot reference a trigger of a different type: fwd_z is forward, r7 is regular | Oracle equivalent: ORA-25022
+(1 row)
+
+-- a forward trigger in c2 may follow one of c1 (edition order agrees)
+CALL ebr.set_edition('c2');
+CALL
+CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER fwd_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg('fwd_b')$$, follows => 'fwd_a');
+CALL
+-- a root session fires regular, then forward (c1 in FOLLOWS order, then c2)
+CALL ebr.set_edition('ora$base');
+CALL
+INSERT INTO t (id) VALUES (2);
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.order_of(2), 'alpha zeta aaa beta abc fwd_z fwd_a fwd_b', 'forward FOLLOWS order within and across editions');
+                          eq                          
+------------------------------------------------------
+ ok: forward FOLLOWS order within and across editions
+(1 row)
+
+-- a c1 session fires its own reverse triggers in PRECEDES order, and c2's forward trigger
+CALL ebr.set_edition('c1');
+CALL
+INSERT INTO t (id) VALUES (3);
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.order_of(3), 'alpha zeta aaa beta abc fwd_b rev_z rev_a', 'reverse PRECEDES order');
+             eq             
+----------------------------
+ ok: reverse PRECEDES order
+(1 row)
+
+-- per edition: aaa redefined in c2 without FOLLOWS fires in name order there; ora$base unchanged
+CALL ebr.set_edition('c2');
+CALL
+CREATE OR REPLACE TRIGGER aaa BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION lg('aaa2');
+CREATE TRIGGER
+INSERT INTO t (id) VALUES (4);
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.order_of(4), 'aaa2 alpha zeta beta abc rev_z rev_a', 'redefined without FOLLOWS: name order in c2 (c1 reverse triggers fire too, R-26)');
+                                          eq                                          
+--------------------------------------------------------------------------------------
+ ok: redefined without FOLLOWS: name order in c2 (c1 reverse triggers fire too, R-26)
+(1 row)
+
+CALL ebr.set_edition('ora$base');
+CALL
+INSERT INTO t (id) VALUES (5);
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.order_of(5), 'alpha zeta aaa beta abc fwd_z fwd_a fwd_b', 'root edition keeps its order');
+                eq                
+----------------------------------
+ ok: root edition keeps its order
+(1 row)
+
+-- disabling an inherited ordered trigger in c1 actualizes it with its order
+CALL ebr.set_edition('c1');
+CALL
+ALTER TABLE t DISABLE TRIGGER alpha;
+ALTER TABLE
+ALTER TABLE t ENABLE TRIGGER alpha;
+ALTER TABLE
+SELECT edition_name, physical_name FROM ebr.triggers_ae WHERE trigger_name IN ('beta', 'alpha') ORDER BY 1, 2;
+ edition_name |     physical_name      
+--------------+------------------------
+ c1           | alpha$c1
+ ora$base     | alpha$ora$base
+ ora$base     | zeta~aaa~beta$ora$base
+(3 rows)
+
+CALL ebr.set_edition('c1');
+CALL
+ALTER TABLE t DISABLE TRIGGER beta;
+ALTER TABLE
+SELECT edition_name, physical_name, status FROM ebr.triggers_ae WHERE trigger_name = 'beta' ORDER BY 1;
+ edition_name |     physical_name      |  status  
+--------------+------------------------+----------
+ c1           | zeta~aaa~beta$c1       | DISABLED
+ ora$base     | zeta~aaa~beta$ora$base | ENABLED
+(2 rows)
+
+ALTER TABLE t ENABLE TRIGGER beta;
+ALTER TABLE
+INSERT INTO t (id) VALUES (6);
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.order_of(6), 'alpha zeta aaa beta abc fwd_b rev_z rev_a', 'actualized copy keeps FOLLOWS');
+                eq                 
+-----------------------------------
+ ok: actualized copy keeps FOLLOWS
+(1 row)
+
+-- dictionary (USER_TRIGGER_ORDERING)
+SELECT table_name, trigger_name, edition_name, referenced_trigger_name, ordering_type
+FROM ebr.trigger_ordering ORDER BY 3, 2, 4;
+ table_name | trigger_name | edition_name | referenced_trigger_name | ordering_type 
+------------+--------------+--------------+-------------------------+---------------
+ t          | beta         | c1           | aaa                     | FOLLOWS
+ t          | fwd_a        | c1           | fwd_z                   | FOLLOWS
+ t          | rev_z        | c1           | rev_a                   | PRECEDES
+ t          | fwd_b        | c2           | fwd_a                   | FOLLOWS
+ t          | aaa          | ora$base     | zeta                    | FOLLOWS
+ t          | abc          | ora$base     | alpha                   | FOLLOWS
+ t          | abc          | ora$base     | zeta                    | FOLLOWS
+ t          | beta         | ora$base     | aaa                     | FOLLOWS
+(8 rows)
+

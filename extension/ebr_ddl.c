@@ -276,6 +276,8 @@ ebr_on_ddl_end(PG_FUNCTION_ARGS)
 	char	   *cur;
 	char	   *snap;
 	const char *s;
+	const char *ne;
+	bool		ne_on;
 	ListCell   *lc;
 
 	if (!CALLED_AS_EVENT_TRIGGER(fcinfo))
@@ -283,6 +285,8 @@ ebr_on_ddl_end(PG_FUNCTION_ARGS)
 	if (pipeline_off())
 		PG_RETURN_NULL();
 	cur = ebr_current_edition();
+	ne = GetConfigOption("ebr._noneditionable", true, false);
+	ne_on = ne != NULL && strcmp(ne, "on") == 0;
 	s = GetConfigOption("ebr._snapshot", true, false);
 	snap = pstrdup(s ? s : ",");
 	foreach(lc, ebr_qrows("SELECT classid::text, objid::text, command_tag, object_identity FROM pg_event_trigger_ddl_commands()"
@@ -324,6 +328,32 @@ ebr_on_ddl_end(PG_FUNCTION_ARGS)
 		moved = in_snap && strstr(snap, psprintf(",%s@%u,", key, get_namespace_oid(nsp, true))) == NULL;
 		create = tag != NULL && strncmp(tag, "CREATE ", 7) == 0;
 		(void) ebr_layer_info(nsp, &schema, &edition);
+		if (ne_on && create && kind_in(kind, EDITIONABLE_KINDS))
+		{
+			/* CREATE NONEDITIONABLE ... (R-09, D-033): register, keep in the base schema, apply the
+			 * rules for non-editioned objects */
+			const char *cls;
+			char	   *name;
+			char	   *args;
+
+			ebr_identity(classid, objid, &cls, &name, &args);
+			if (schema != NULL &&
+				ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.layer WHERE schema_name = $1::name AND layer_schema <> $2::name"
+						  " AND ebr._find_in_layer(layer_schema, $3, $4::name, $5) IS NOT NULL)", 5, schema, nsp, cls, name, args))
+				ebr_raise("42710", "ORA-00955", "Drop the editioned versions first, or use another name.",
+						  "name \"%s\" is already used by an editioned %s", name, kind);
+			ebr_qexec("INSERT INTO ebr.noneditionable (schema_name, object_class, object_kind, object_name, argtypes)"
+					  " VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING", 5,
+					  schema ? schema : nsp, cls, upper_ascii(kind), name, args);
+			if (schema != NULL && strcmp(nsp, schema) != 0)
+				relocate(classid, objid, kind, schema);
+			if (streq(kind, "view"))
+				(void) DirectFunctionCall1(ebr_check_noneditioned, ObjectIdGetDatum(objid));
+			else if (streq(kind, "function") || streq(kind, "procedure"))
+				(void) DirectFunctionCall1(ebr_check_noneditioned_proc, ObjectIdGetDatum(objid));
+			ebr_set_local("ebr._ne_done", "yes");
+			continue;
+		}
 		if (moved)
 			ebr_raise("55000", NULL, "Editioned objects stay in the edition where they were created.",
 					  "cannot move %s out of its edition layer", S(ident));
@@ -339,6 +369,20 @@ ebr_on_ddl_end(PG_FUNCTION_ARGS)
 		if (kind_in(kind, EDITIONABLE_KINDS) && ebr_editionable_has(schema, ebr_kind_type(kind)))
 		{
 			bool		is_new = strcmp(nsp, schema) != 0 && !in_snap;
+
+			if (is_new)
+			{
+				const char *cls;
+				char	   *name;
+				char	   *args;
+
+				/* a NONEDITIONABLE object is the same object in every edition (ORA-00955) */
+				ebr_identity(classid, objid, &cls, &name, &args);
+				if (ebr_is_noneditionable(schema, cls, name, args))
+					ebr_raise("42710", "ORA-00955",
+							  psprintf("It is the same object in every edition: replace it as %s.%s.", schema, name),
+							  "name \"%s\" is already used by a NONEDITIONABLE %s", name, kind);
+			}
 
 			/* editioned object: only the current edition's layer may change (D-006) */
 			if (target != NULL && strcmp(nsp, target) != 0)
@@ -439,12 +483,14 @@ ebr_on_sql_drop(PG_FUNCTION_ARGS)
 		if (!(streq(type, "function") || streq(type, "procedure") || streq(type, "aggregate") || streq(type, "view") ||
 			  streq(type, "type") || streq(type, "domain")))
 			continue;
+		cls = classid == ProcedureRelationId ? "proc" : classid == RelationRelationId ? "rel" : "type";
+		if (ebr_is_noneditionable(r[3], cls, r[5], r[6]))
+			continue;			/* one object for every edition: dropped from any edition */
 		if (!ebr_layer_info(r[3], &schema, &edition))
 			continue;
 		kind = streq(type, "domain") ? "type" : type;
 		if (!ebr_editionable_has(schema, ebr_kind_type(kind)))
 			continue;
-		cls = classid == ProcedureRelationId ? "proc" : classid == RelationRelationId ? "rel" : "type";
 		if (ebr_is_marker(classid, objid))
 			ebr_raise(streq(cls, "rel") ? "42P01" : streq(cls, "type") ? "42704" : "42883", "ORA-04043", NULL,
 					  "%s %s does not exist", kind, S(ident));
@@ -467,6 +513,16 @@ ebr_on_sql_drop(PG_FUNCTION_ARGS)
 			ebr_raise("55000", NULL, "Switch to that edition with CALL ebr.set_edition(...).",
 					  "cannot drop %s %s from edition %s: it belongs to edition %s", kind, S(ident), cur, edition);
 	}
+	/* NONEDITIONABLE registry rows of dropped objects (directly or by cascade) */
+	ebr_qexec("DELETE FROM ebr.noneditionable n USING pg_event_trigger_dropped_objects() d"
+			  " WHERE (d.object_type = 'trigger' AND n.object_class = 'trigger' AND n.schema_name = d.address_names[1]"
+			  "        AND n.table_name = d.address_names[2] AND n.object_name = d.address_names[3])"
+			  "    OR (d.object_type IN ('function', 'procedure', 'aggregate') AND n.object_class = 'proc'"
+			  "        AND n.schema_name = d.schema_name AND n.object_name = d.address_names[array_length(d.address_names, 1)]"
+			  "        AND n.argtypes = coalesce(array_to_string(ARRAY(SELECT format_type(to_regtype(x), NULL) FROM unnest(d.address_args) x), ', '), ''))"
+			  "    OR (d.object_type = 'view' AND n.object_class = 'rel' AND n.schema_name = d.schema_name AND n.object_name = d.object_name)"
+			  "    OR (d.object_type IN ('type', 'domain') AND n.object_class = 'type' AND n.schema_name = d.schema_name AND n.object_name = d.object_name)"
+			  "    OR (d.object_type = 'schema' AND n.schema_name = d.object_name)", 0);
 	(void) DirectFunctionCall1(ebr_flush_plan_invalidations, (Datum) 0);
 	PG_RETURN_NULL();
 }
@@ -642,7 +698,7 @@ ebr_prepare_uninstall(PG_FUNCTION_ARGS)
 	foreach(lc, ebr_qrows("SELECT table_oid::oid::text, trigger_name::text FROM (SELECT DISTINCT table_oid, trigger_name FROM ebr.trigger_version WHERE kind = 'regular') d", 0))
 	{
 		char	  **k = (char **) lfirst(lc);
-		char	  **v = ebr_qrow("SELECT t.nonexistent::text, t.schema_name::text, t.trigger_oid::text FROM ebr.trigger_version t"
+		char	  **v = ebr_qrow("SELECT t.nonexistent::text, t.schema_name::text, t.trigger_oid::text, t.order_key FROM ebr.trigger_version t"
 								 " JOIN unnest(" EBR_SPLIT("$3") ") WITH ORDINALITY c(ed, i) ON c.ed = t.edition_name"
 								 " WHERE t.table_oid = $1::oid::regclass AND t.trigger_name = $2::name AND t.kind = 'regular'"
 								 " ORDER BY c.i LIMIT 1", 3, k[0], k[1], chain);
@@ -650,8 +706,12 @@ ebr_prepare_uninstall(PG_FUNCTION_ARGS)
 		if (v != NULL && streq(v[0], "false"))
 		{
 			char	   *prev_path = ebr_push_path(def_ed, v[1]);
+			/* an ordered trigger keeps its sort key as its name, so it keeps its firing order */
 			char	   *def = ebr_qtext("SELECT regexp_replace(regexp_replace(ebr._versioned_triggerdef($1::oid, $2::name, 0), $3, ''), $4, '')",
-										4, v[2], k[1], " WHEN \\(ebr\\.trigger_fires\\(0\\)\\)", "ebr\\.trigger_fires\\(0\\) AND ");
+										4, v[2], v[3] ? v[3] : k[1], " WHEN \\(ebr\\.trigger_fires\\(0\\)\\)", "ebr\\.trigger_fires\\(0\\) AND ");
+
+			if (v[3] != NULL)
+				ereport(NOTICE, (errmsg_internal("pg_ebr: trigger %s is kept as \"%s\" to keep its FOLLOWS / PRECEDES order", k[1], v[3])));
 
 			ebr_exec(def, 0);
 			ebr_pop_path(prev_path);
@@ -751,17 +811,34 @@ ebr_visible_trigger(PG_FUNCTION_ARGS)
 {
 	TupleDesc	tupdesc;
 	char	  **row;
+	int			ncols;
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		PG_RETURN_NULL();
-	row = ebr_qrow("SELECT version_id, table_oid::oid, schema_name, table_name, trigger_name, edition_name, kind,"
-				   " physical_name, trigger_oid, nonexistent, ev_view_name FROM (" VISIBLE_TRIGGER_SQL ") v",
+
+	/* every column of the table, in table order, so the row follows the table's definition */
+	row = ebr_qrow("SELECT v.*, (SELECT count(*) FROM pg_attribute WHERE attrelid = 'ebr.trigger_version'::regclass"
+				   " AND attnum > 0 AND NOT attisdropped)::text FROM (" VISIBLE_TRIGGER_SQL ") v",
 				   3, psprintf("%u", PG_GETARG_OID(0)), NameStr(*PG_GETARG_NAME(1)), ebr_current_edition());
 	if (row == NULL)
 		PG_RETURN_NULL();
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "pg_ebr: return type must be a row type");
-	PG_RETURN_DATUM(HeapTupleGetDatum(BuildTupleFromCStrings(TupleDescGetAttInMetadata(BlessTupleDesc(tupdesc)), row)));
+	ncols = 0;
+	for (int i = 0; i < tupdesc->natts; i++)
+		if (!TupleDescAttr(tupdesc, i)->attisdropped)
+			ncols++;
+	if (row[ncols] == NULL || atoi(row[ncols]) != ncols)
+		elog(ERROR, "pg_ebr: ebr._visible_trigger: %d result columns, ebr.trigger_version has %s", ncols, row[ncols] ? row[ncols] : "?");
+	{
+		/* values by attribute position: dropped columns take no value from the row */
+		char	  **values = palloc0(sizeof(char *) * Max(tupdesc->natts, 1));
+
+		for (int i = 0, k = 0; i < tupdesc->natts; i++)
+			if (!TupleDescAttr(tupdesc, i)->attisdropped)
+				values[i] = row[k++];
+		PG_RETURN_DATUM(HeapTupleGetDatum(BuildTupleFromCStrings(TupleDescGetAttInMetadata(BlessTupleDesc(tupdesc)), values)));
+	}
 }
 
 PG_FUNCTION_INFO_V1(ebr_is_registered_trigger);
@@ -850,4 +927,25 @@ ebr_base_schema_oids(PG_FUNCTION_ARGS)
 							  " JOIN pg_namespace n ON n.nspname = s.schema_name", 0);
 
 	PG_RETURN_DATUM(OidInputFunctionCall(F_ARRAY_IN, v, OIDOID, -1));
+}
+
+/* CREATE NONEDITIONABLE FUNCTION | PROCEDURE | VIEW | TYPE | TRIGGER ... (R-09, D-033) */
+PG_FUNCTION_INFO_V1(ebr_create_noneditionable);
+Datum
+ebr_create_noneditionable(PG_FUNCTION_ARGS)
+{
+	char	   *ddl = PG_ARGISNULL(0) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(0));
+	const char *done;
+
+	if (ddl == NULL || !ebr_qbool("SELECT $1 ~* $2", 2, ddl, "^\\s*create\\s"))
+		ebr_raise("22023", NULL, NULL, "create_noneditionable expects a CREATE statement");
+	ebr_set_local("ebr._noneditionable", "on");
+	ebr_set_local("ebr._ne_done", "");
+	ebr_exec(ddl, 0);
+	ebr_set_local("ebr._noneditionable", "");
+	done = GetConfigOption("ebr._ne_done", true, false);
+	if (done == NULL || done[0] == '\0')
+		ebr_raise("42809", NULL, "NONEDITIONABLE applies to functions, procedures, views, types and triggers.",
+				  "the statement did not create a function, procedure, view, type or trigger");
+	PG_RETURN_VOID();
 }

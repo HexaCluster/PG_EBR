@@ -67,6 +67,7 @@ extern bool ebr_try(void (*fn) (void *), void *arg, char **message);
 extern const char *ebr_obj_kind(Oid classid, Oid objid);
 extern char *ebr_obj_namespace(Oid classid, Oid objid);
 extern bool ebr_is_editioned(Oid classid, Oid objid);
+extern bool ebr_is_noneditionable(const char *schema, const char *cls, const char *name, const char *args);
 extern char *ebr_first_violation(const char *schema);
 extern Oid	ebr_find_in_layer(const char *layer, const char *cls, const char *name, const char *args);
 extern bool ebr_is_marker(Oid classid, Oid objid);

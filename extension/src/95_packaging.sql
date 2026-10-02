@@ -21,6 +21,7 @@ SELECT pg_catalog.pg_extension_config_dump('ebr.nonexistent_marker_id_seq', '');
 SELECT pg_catalog.pg_extension_config_dump('ebr.trigger_version', '');
 SELECT pg_catalog.pg_extension_config_dump('ebr.trigger_version_version_id_seq', '');
 SELECT pg_catalog.pg_extension_config_dump('ebr.editioning_view', '');
+SELECT pg_catalog.pg_extension_config_dump('ebr.noneditionable', '');
 
 -- Recompute everything that is stored as an OID or derived from the registry.
 CREATE PROCEDURE ebr.after_restore()

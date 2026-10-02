@@ -35,6 +35,13 @@ CALL ebr.drop_trigger('fwd', 'emp_');
 CREATE TRIGGER extra AFTER INSERT ON emp_ FOR EACH ROW EXECUTE FUNCTION audit_fn();
 DROP TRIGGER "extra$v2" ON emp_;
 SELECT ebr_test.eq((SELECT count(*) FROM ebr.triggers_ae WHERE table_name = 'emp_')::int, 3, 'owner: registry kept in step (audit x2, fwd dropped marker)');
+-- EBR-101 as the owner: an ordered trigger and a NONEDITIONABLE function (registry rows under RLS)
+CALL ebr.create_trigger($$CREATE TRIGGER aaa_after AFTER INSERT ON emp_ FOR EACH ROW EXECUTE FUNCTION audit_fn()$$, follows => 'audit');
+CALL ebr.create_noneditionable($$CREATE FUNCTION owner_ne() RETURNS int LANGUAGE sql AS 'SELECT 1'$$);
+SELECT ebr_test.eq((SELECT physical_name::text FROM ebr.triggers_ae WHERE trigger_name = 'aaa_after'), 'audit~aaa_after$v2', 'owner: FOLLOWS ordering');
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.noneditionable_objects WHERE object_name = 'owner_ne')::int, 1, 'owner: NONEDITIONABLE registered');
+DROP TRIGGER aaa_after ON emp_;
+DROP FUNCTION owner_ne();
 RESET ROLE;
 -- another role cannot tamper with the registry rows of objects it does not own
 GRANT USAGE ON SCHEMA app TO regress_ebr_app;
@@ -44,6 +51,7 @@ UPDATE ebr.trigger_version SET nonexistent = true;
 DELETE FROM ebr.trigger_version;
 DELETE FROM ebr.nonexistent;
 DELETE FROM ebr.editioning_view;
+SELECT ebr_test.err($$INSERT INTO ebr.noneditionable (schema_name, object_class, object_kind, object_name) VALUES ('app', 'proc', 'FUNCTION', 'x')$$, '42501', 'other role: NONEDITIONABLE insert refused');
 RESET ROLE;
 SELECT ebr_test.eq((SELECT count(*) FILTER (WHERE NOT nonexistent) FROM ebr.trigger_version)::int, 2, 'other role: updates and deletes did not touch the registry');
 SELECT ebr_test.eq((SELECT count(*) FROM ebr.nonexistent)::int, 1, 'other role: markers untouched');

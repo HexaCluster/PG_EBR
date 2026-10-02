@@ -4,6 +4,27 @@
 -- 90_event_triggers.sql.
 
 -- ---------------------------------------------------------------------------------------------
+-- NONEDITIONABLE objects (R-09, D-033): one object for every edition, kept in the base schema.
+-- Identified by name (not OID), so the rows survive dump and restore unchanged. Triggers carry
+-- their table's name.
+-- ---------------------------------------------------------------------------------------------
+CREATE TABLE ebr.noneditionable (
+    schema_name  name NOT NULL,
+    object_class text NOT NULL CHECK (object_class IN ('proc', 'rel', 'type', 'trigger')),
+    object_kind  text NOT NULL,
+    object_name  name NOT NULL,
+    argtypes     text NOT NULL DEFAULT '',
+    table_name   name NOT NULL DEFAULT '',
+    PRIMARY KEY (schema_name, object_class, object_name, argtypes, table_name)
+);
+GRANT SELECT ON ebr.noneditionable TO PUBLIC;
+
+-- ALTER FUNCTION | PROCEDURE | VIEW | TYPE name EDITIONABLE | NONEDITIONABLE: only on schemas that
+-- are not enabled for editions; enabling them later honours it (E02). ORA-38825 otherwise.
+CREATE PROCEDURE ebr.alter_editionable(p_kind text, p_name text, p_editionable boolean)
+LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_alter_editionable';
+
+-- ---------------------------------------------------------------------------------------------
 -- Classification
 -- ---------------------------------------------------------------------------------------------
 

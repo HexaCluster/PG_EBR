@@ -1,0 +1,182 @@
+-- OBJ-09: per-object NONEDITIONABLE (Oracle R-09, E02). A NONEDITIONABLE object is one object for
+-- every edition: it lives in the base schema, is never versioned, and follows the rules for
+-- non-editioned objects. Its EDITIONABLE property cannot be changed once the schema is enabled
+-- (ORA-38825); before that it can, and enabling the schema honours it.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE TABLE t (id int PRIMARY KEY, note text);
+CREATE TABLE
+CREATE FUNCTION ed_f() RETURNS text LANGUAGE sql AS $$ SELECT 'ed base' $$;
+CREATE FUNCTION
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+-- created from v2, it lands in the base schema and is the same object in every edition
+CALL ebr.create_noneditionable($$CREATE FUNCTION ne_f() RETURNS text LANGUAGE sql AS 'SELECT ''ne'''$$);
+CALL
+SELECT ebr_test.eq((SELECT pronamespace::regnamespace::text FROM pg_proc WHERE proname = 'ne_f'), 'hr', 'NONEDITIONABLE function lives in the base schema');
+                          eq                          
+------------------------------------------------------
+ ok: NONEDITIONABLE function lives in the base schema
+(1 row)
+
+CALL ebr.set_edition('ora$base');
+CALL
+SELECT ebr_test.eq(ne_f(), 'ne', 'visible in ora$base too');
+             eq              
+-----------------------------
+ ok: visible in ora$base too
+(1 row)
+
+CALL ebr.set_edition('v2');
+CALL
+SELECT owner, object_name, object_type, arguments FROM ebr.noneditionable_objects ORDER BY 2;
+ owner | object_name | object_type | arguments 
+-------+-------------+-------------+-----------
+ hr    | ne_f        | FUNCTION    | 
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.objects_ae WHERE object_name = 'ne_f'), 0::bigint, 'not listed as an editioned object');
+                  eq                   
+---------------------------------------
+ ok: not listed as an editioned object
+(1 row)
+
+-- an editioned object may not take its name (ORA-00955), and the flag cannot change (ORA-38825)
+SELECT ebr_test.err($$CREATE FUNCTION ne_f() RETURNS text LANGUAGE sql AS 'SELECT ''ed'''$$, '42710', 'editioned copy of a NONEDITIONABLE name (ORA-00955)', 'NONEDITIONABLE');
+                                                                           err                                                                           
+---------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: editioned copy of a NONEDITIONABLE name (ORA-00955) [42710] name "ne_f" is already used by a NONEDITIONABLE function | Oracle equivalent: ORA-00955
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.alter_editionable('function', 'ne_f()', true)$$, '55000', 'EDITIONABLE property fixed on an enabled schema (ORA-38825)', 'cannot be altered');
+                                                                                                   err                                                                                                   
+---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: EDITIONABLE property fixed on an enabled schema (ORA-38825) [55000] the EDITIONABLE property of function ne_f() cannot be altered: schema hr is enabled for editions | Oracle equivalent: ORA-38825
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.alter_editionable('function', 'ed_f()', false)$$, '55000', 'also for editioned objects (ORA-38825)', 'cannot be altered');
+                                                                                        err                                                                                         
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: also for editioned objects (ORA-38825) [55000] the EDITIONABLE property of function ed_f() cannot be altered: schema hr is enabled for editions | Oracle equivalent: ORA-38825
+(1 row)
+
+-- rules for non-editioned objects apply (ORA-38818, PLS-00754)
+SELECT ebr_test.err($$CALL ebr.create_noneditionable('CREATE VIEW ne_v AS SELECT ed_f() AS x')$$, '42P17', 'NONEDITIONABLE view using an editioned function (ORA-38818)', 'depends on editioned object');
+                                                                             err                                                                              
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: NONEDITIONABLE view using an editioned function (ORA-38818) [42P17] view ne_v depends on editioned object function ed_f() | Oracle equivalent: ORA-38818
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_noneditionable('CREATE FUNCTION ne_g() RETURNS text LANGUAGE sql BEGIN ATOMIC SELECT ed_f(); END')$$, '42P17', 'NONEDITIONABLE SQL-standard function using an editioned one (PLS-00754)', 'depends on editioned object');
+                                                                                      err                                                                                       
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: NONEDITIONABLE SQL-standard function using an editioned one (PLS-00754) [42P17] function ne_g() depends on editioned object function ed_f() | Oracle equivalent: PLS-00754
+(1 row)
+
+CALL ebr.create_noneditionable($$CREATE FUNCTION ne_h() RETURNS text LANGUAGE plpgsql AS 'BEGIN RETURN ed_f(); END'$$);
+CALL
+CREATE FUNCTION ed_f() RETURNS text LANGUAGE sql AS $$ SELECT 'ed v2' $$;
+CREATE FUNCTION
+SELECT ebr_test.eq(ne_h(), 'ed v2', 'late-bound NONEDITIONABLE body calls the session edition''s version');
+                                   eq                                   
+------------------------------------------------------------------------
+ ok: late-bound NONEDITIONABLE body calls the session edition's version
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.create_noneditionable('CREATE TABLE x (a int)')$$, '42809', 'only editionable kinds', 'did not create');
+                                                     err                                                      
+--------------------------------------------------------------------------------------------------------------
+ ok: only editionable kinds [42809] the statement did not create a function, procedure, view, type or trigger
+(1 row)
+
+-- a NONEDITIONABLE trigger is one plain trigger that fires in every edition
+CREATE FUNCTION note_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.note := coalesce(NEW.note, '') || 'ne;'; RETURN NEW; END $$;
+CREATE FUNCTION
+CALL ebr.create_noneditionable($$CREATE TRIGGER ne_t BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION note_fn()$$);
+CALL
+SELECT tgname FROM pg_trigger WHERE tgrelid = 'hr.t'::regclass AND NOT tgisinternal ORDER BY 1;
+ tgname 
+--------
+ ne_t
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.triggers_ae WHERE trigger_name = 'ne_t'), 0::bigint, 'no trigger versions');
+           eq            
+-------------------------
+ ok: no trigger versions
+(1 row)
+
+INSERT INTO t (id) VALUES (1);
+INSERT 0 1
+CALL ebr.set_edition('ora$base');
+CALL
+INSERT INTO t (id) VALUES (2);
+INSERT 0 1
+SELECT id, note FROM t ORDER BY id;
+ id | note 
+----+------
+  1 | ne;
+  2 | ne;
+(2 rows)
+
+-- dropping from any edition drops the one object and its registry row
+CALL ebr.set_edition('v2');
+CALL
+DROP FUNCTION ne_h();
+DROP FUNCTION
+DROP TRIGGER ne_t ON t;
+DROP TRIGGER
+SELECT owner, object_name, object_type, arguments, table_name FROM ebr.noneditionable_objects ORDER BY 2;
+ owner | object_name | object_type | arguments | table_name 
+-------+-------------+-------------+-----------+------------
+ hr    | ne_f        | FUNCTION    |           | 
+(1 row)
+
+-- a schema without editions: the flag can change, and enabling honours it (E02)
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE SCHEMA sales;
+CREATE SCHEMA
+CREATE FUNCTION sales.sf() RETURNS int LANGUAGE sql AS 'SELECT 1';
+CREATE FUNCTION
+CREATE FUNCTION sales.sg() RETURNS int LANGUAGE sql AS 'SELECT 2';
+CREATE FUNCTION
+CREATE VIEW sales.sv AS SELECT 1 AS a;
+CREATE VIEW
+CALL ebr.alter_editionable('function', 'sales.sf()', false);
+CALL
+CALL ebr.alter_editionable('function', 'sales.sg()', false);
+CALL
+CALL ebr.alter_editionable('function', 'sales.sg()', true);
+CALL
+SELECT owner, object_name, object_type FROM ebr.noneditionable_objects WHERE owner = 'sales';
+ owner | object_name | object_type 
+-------+-------------+-------------
+ sales | sf          | FUNCTION
+(1 row)
+
+CALL ebr.enable_editions('sales');
+CALL
+SELECT object_name, object_type, edition_name FROM ebr.objects_ae WHERE owner = 'sales' ORDER BY 1;
+ object_name | object_type | edition_name 
+-------------+-------------+--------------
+ sg          | FUNCTION    | ora$base
+ sv          | VIEW        | ora$base
+(2 rows)
+
+SELECT ebr_test.err($$CALL ebr.alter_editionable('function', 'sales.sf()', true)$$, '55000', 'fixed once the schema is enabled', 'cannot be altered');
+                                                                                         err                                                                                         
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: fixed once the schema is enabled [55000] the EDITIONABLE property of function sales.sf() cannot be altered: schema sales is enabled for editions | Oracle equivalent: ORA-38825
+(1 row)
+

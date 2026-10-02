@@ -6,6 +6,9 @@ SELECT edition_name, parent_edition_name, usable, is_default FROM ebr.editions O
 SELECT owner, object_name, object_type, arguments, edition_name, status FROM ebr.objects_ae ORDER BY 1, 2, 5, 3;
 SELECT table_name, editioning_view, trigger_name, edition_name, crossedition, status FROM ebr.triggers_ae ORDER BY 1, 3, 4;
 SELECT owner, view_name, table_name, edition_name, read_only FROM ebr.editioning_views_ae ORDER BY 1, 2, 4;
+SELECT table_name, trigger_name, edition_name, referenced_trigger_name, ordering_type FROM ebr.trigger_ordering ORDER BY 1, 2, 3, 4;
+SELECT trigger_name, edition_name, physical_name FROM ebr.triggers_ae WHERE trigger_name = 'aaa_mark' ORDER BY 2;
+SELECT owner, object_name, object_type, arguments, table_name FROM ebr.noneditionable_objects ORDER BY 1, 2;
 SELECT * FROM ebr.use_grant ORDER BY 1, 2;
 SELECT ebr.search_path_for('v3');
 -- behaviour: triggers fire per edition, markers still hide, views bound to the right versions
@@ -18,5 +21,6 @@ SELECT id, phone, cc, local FROM emp_ WHERE id = 10;
 SELECT msg FROM log_ WHERE msg LIKE '% 10';
 ROLLBACK;
 CALL ebr.set_edition('v3');
+SELECT shared_f() AS noneditionable_in_v3;
 SELECT id, phone, tag FROM dir ORDER BY id;
 DO $$ BEGIN BEGIN CALL ebr.set_edition('ora$base'); EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'ora$base: %', SQLERRM; END; END $$;
