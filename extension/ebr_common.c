@@ -8,7 +8,10 @@
 
 #include "catalog/pg_collation.h"
 #include "catalog/pg_type.h"
+#include "access/xact.h"
 #include "executor/spi.h"
+#include "miscadmin.h"
+#include "utils/resowner.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "utils/builtins.h"
@@ -55,8 +58,25 @@ typedef enum
 	Q_TEXT,
 	Q_BOOL,
 	Q_LIST,
-	Q_EXEC
+	Q_EXEC,
+	Q_ROW,
+	Q_ROWS
 } QMode;
+
+/* Every column of one row, copied into the caller's context. */
+static char **
+copy_row(HeapTuple tup, TupleDesc desc, MemoryContext caller)
+{
+	char	  **row = MemoryContextAllocZero(caller, sizeof(char *) * Max(desc->natts, 1));
+
+	for (int c = 0; c < desc->natts; c++)
+	{
+		char	   *v = SPI_getvalue(tup, desc, c + 1);
+
+		row[c] = v ? MemoryContextStrdup(caller, v) : NULL;
+	}
+	return row;
+}
 
 static void *
 qrun(QMode mode, const char *sql, int nargs, va_list ap)
@@ -78,12 +98,32 @@ qrun(QMode mode, const char *sql, int nargs, va_list ap)
 	}
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "pg_ebr: SPI_connect failed");
-	rc = SPI_execute_with_args(sql, nargs, types, values, nulls, false, mode == Q_LIST ? 0 : (mode == Q_EXEC ? 0 : 1));
+	rc = SPI_execute_with_args(sql, nargs, types, values, nulls, false,
+							   (mode == Q_TEXT || mode == Q_BOOL || mode == Q_ROW) ? 1 : 0);
 	if (rc < 0)
 		elog(ERROR, "pg_ebr: SPI failed (%d): %s", rc, sql);
 	if (mode != Q_EXEC && SPI_tuptable != NULL)
 	{
-		if (mode == Q_LIST)
+		if (mode == Q_ROWS)
+		{
+			List	   *rows = NIL;
+
+			for (uint64 i = 0; i < SPI_processed; i++)
+			{
+				char	  **row = copy_row(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, caller);
+				MemoryContext old = MemoryContextSwitchTo(caller);
+
+				rows = lappend(rows, row);
+				MemoryContextSwitchTo(old);
+			}
+			result = rows;
+		}
+		else if (mode == Q_ROW)
+		{
+			if (SPI_processed > 0)
+				result = copy_row(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, caller);
+		}
+		else if (mode == Q_LIST)
 		{
 			List	   *list = NIL;
 
@@ -157,6 +197,30 @@ ebr_qexec(const char *sql, int nargs,...)
 	va_start(ap, nargs);
 	(void) qrun(Q_EXEC, sql, nargs, ap);
 	va_end(ap);
+}
+
+char **
+ebr_qrow(const char *sql, int nargs,...)
+{
+	va_list		ap;
+	char	  **r;
+
+	va_start(ap, nargs);
+	r = qrun(Q_ROW, sql, nargs, ap);
+	va_end(ap);
+	return r;
+}
+
+List *
+ebr_qrows(const char *sql, int nargs,...)
+{
+	va_list		ap;
+	List	   *r;
+
+	va_start(ap, nargs);
+	r = qrun(Q_ROWS, sql, nargs, ap);
+	va_end(ap);
+	return r;
 }
 
 char *
@@ -448,4 +512,94 @@ ebr_build_path(const char *edition, const char *home, const char *tail)
 		appendStringInfoString(&buf, entry);
 	}
 	return buf.data;
+}
+
+/* -------------------------------------------------------------------------------------------
+ * Layers, local settings, subtransactions
+ * -----------------------------------------------------------------------------------------*/
+
+bool
+ebr_layer_info(const char *nsp, char **schema, char **edition)
+{
+	char	  **row;
+
+	*schema = *edition = NULL;
+	if (nsp == NULL)
+		return false;
+	row = ebr_qrow("SELECT schema_name, edition_name FROM ebr.layer WHERE layer_schema = $1::name", 1, nsp);
+	if (row == NULL)
+		return false;
+	*schema = row[0];
+	*edition = row[1];
+	return true;
+}
+
+char *
+ebr_layer_of(const char *schema, const char *edition)
+{
+	if (schema == NULL || edition == NULL)
+		return NULL;
+	return ebr_qtext("SELECT layer_schema FROM ebr.layer WHERE schema_name = $1::name AND edition_name = $2",
+					 2, schema, edition);
+}
+
+/* set_config(name, value, true) */
+void
+ebr_set_local(const char *name, const char *value)
+{
+	(void) set_config_option(name, value, superuser() ? PGC_SUSET : PGC_USERSET, PGC_S_SESSION,
+							 GUC_ACTION_LOCAL, true, 0, false);
+}
+
+char *
+ebr_push_path(const char *edition, const char *home)
+{
+	char	   *prev = pstrdup(GetConfigOption("search_path", false, false));
+
+	ebr_set_local("search_path", ebr_build_path(edition, home, prev));
+	return prev;
+}
+
+void
+ebr_pop_path(const char *prev)
+{
+	ebr_set_local("search_path", prev);
+}
+
+/*
+ * Run fn(arg) in a subtransaction, as a PL/pgSQL EXCEPTION WHEN OTHERS block does. On error the
+ * subtransaction is rolled back (settings changed inside it too) and the message is returned.
+ */
+bool
+ebr_try(void (*fn) (void *), void *arg, char **message)
+{
+	MemoryContext oldcxt = CurrentMemoryContext;
+	ResourceOwner oldowner = CurrentResourceOwner;
+	volatile bool ok = true;
+
+	*message = NULL;
+	BeginInternalSubTransaction(NULL);
+	MemoryContextSwitchTo(oldcxt);
+	PG_TRY();
+	{
+		fn(arg);
+		ReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(oldcxt);
+		CurrentResourceOwner = oldowner;
+	}
+	PG_CATCH();
+	{
+		ErrorData  *edata;
+
+		MemoryContextSwitchTo(oldcxt);
+		edata = CopyErrorData();
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(oldcxt);
+		CurrentResourceOwner = oldowner;
+		*message = edata->message;
+		ok = false;
+	}
+	PG_END_TRY();
+	return ok;
 }

@@ -15,7 +15,7 @@ PostgreSQL has no editions, and pg_ebr may not change PostgreSQL's source code o
 - functions' `SET` clauses;
 - the catalog functions (`pg_get_viewdef`, `pg_get_functiondef`, `pg_get_triggerdef`).
 
-The extension is a C library (`pg_ebr.so`) for the per-row hot path and the hooks, plus SQL and PL/pgSQL for everything else (D-027). The editioning logic itself is being moved to C in four stages (D-029); editions, sessions, defaults, USE grants and `sys_context` are C already. It uses existing PostgreSQL hooks and APIs only; nothing changes PostgreSQL core. Custom C extensions are required, so managed PostgreSQL services are out of scope.
+The extension is a C library (`pg_ebr.so`) for the per-row hot path and the hooks, plus SQL and PL/pgSQL for everything else (D-027). The editioning logic itself is being moved to C in four stages (D-029); editions, sessions, defaults, USE grants, `sys_context`, editioned objects, markers and dependent re-binding are C already. It uses existing PostgreSQL hooks and APIs only; nothing changes PostgreSQL core. Custom C extensions are required, so managed PostgreSQL services are out of scope.
 
 Before the design was fixed, two things were established by experiment:
 
@@ -156,9 +156,10 @@ Native `CREATE [OR REPLACE] TRIGGER` creates the version for the current edition
 The library has three source files:
 - `pg_ebr.c`: trigger dispatch, the hooks, crossedition context and the editioning-view wrapper;
 - `ebr_common.c` / `ebr_common.h`: helpers shared by the C modules (error raising with the Oracle code, SPI query helpers, the edition graph, `search_path` parsing and building);
-- `ebr_editions.c`: the SQL-callable functions and procedures for editions, sessions, default editions, USE grants and `sys_context`.
+- `ebr_editions.c`: the SQL-callable functions and procedures for editions, sessions, default editions, USE grants and `sys_context`;
+- `ebr_objects.c`: editioned objects: classification, visible versions, markers, rendering definitions, actualize and drop, the ORA-38818 rules, privileges and re-binding of dependents.
 
-Catalog work in the ported code runs as SQL through SPI, with every argument passed as text and cast in the statement. Messages, SQLSTATEs, Oracle codes and hints are the same as before the port; the test suite checks them.
+Simple catalog lookups use the system caches. Catalog queries and rendering run as SQL through SPI, with every argument passed as text and cast in the statement, so definitions are printed exactly as PostgreSQL prints them. Where the PL/pgSQL caught errors (re-binding a dependent), the C code runs the step in a subtransaction. The bodies of generated function markers stay PL/pgSQL, so a dump carries their message. Messages, SQLSTATEs, Oracle codes and hints are the same as before the port; the test suite checks them.
 
 `extension/pg_ebr.c` implements `ebr.trigger_fires` from a per-backend memory cache of the registry and the edition tree.
 
@@ -364,7 +365,7 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 
 **Test runs.** `scripts/build_and_test.sh` builds and installs the extension, runs the suite with the library loaded in every session, then runs the dump / restore test.
 
-**Sources.** `extension/pg_ebr.c`, `ebr_common.c` and `ebr_editions.c` are the C library. `extension/src/*.sql` is assembled in name order into `sql/pg_ebr--0.1.0.sql`:
+**Sources.** `extension/pg_ebr.c`, `ebr_common.c`, `ebr_editions.c` and `ebr_objects.c` are the C library. `extension/src/*.sql` is assembled in name order into `sql/pg_ebr--0.1.0.sql`:
 
 | File | Contents |
 |---|---|
@@ -372,8 +373,8 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | 20 | helpers: error raising, name rules, chains, `search_path` parsing and building (C) |
 | 30 | editions and sessions (C) |
 | 40 | dictionary basics (`sys_context` in C) |
-| 50 | editioned objects, markers, actualize, dependency rules, privileges |
-| 60 | dependent rebinding |
+| 50 | editioned objects, markers, actualize, dependency rules, privileges (C) |
+| 60 | dependent rebinding (C) |
 | 70 | triggers and dispatch |
 | 80 | editioning views and crossedition triggers |
 | 85 | object dictionary views |
