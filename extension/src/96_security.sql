@@ -2,27 +2,20 @@
 -- The event triggers run with the privileges of the user issuing the DDL, so the registry rows
 -- they maintain must be writable by that user, and by nobody else. Row-level security ties
 -- every row to the object it describes; rows whose object is already gone may be removed by
--- anyone (cascaded clean-up). Reading stays open to everyone.
+-- anyone (cascaded clean-up). Reading stays open to everyone. The policy helpers are C
+-- (ebr_ddl.c), using the system caches and PostgreSQL's own privilege checks.
 
 CREATE FUNCTION ebr._owns_relation(p_rel oid) RETURNS boolean
-LANGUAGE sql STABLE AS $$
-    SELECT EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = p_rel AND pg_has_role(current_user, c.relowner, 'MEMBER'))
-$$;
+LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_owns_relation';
 
 CREATE FUNCTION ebr._relation_gone(p_rel oid) RETURNS boolean
-LANGUAGE sql STABLE AS $$
-    SELECT NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = p_rel)
-$$;
+LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_relation_gone';
 
 CREATE FUNCTION ebr._can_create_in(p_schema name) RETURNS boolean
-LANGUAGE sql STABLE AS $$
-    SELECT EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspname = p_schema AND has_schema_privilege(n.oid, 'CREATE'))
-$$;
+LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_can_create_in';
 
 CREATE FUNCTION ebr._schema_gone(p_schema name) RETURNS boolean
-LANGUAGE sql STABLE AS $$
-    SELECT NOT EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspname = p_schema)
-$$;
+LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_schema_gone';
 
 ALTER TABLE ebr.trigger_version ENABLE ROW LEVEL SECURITY;
 CREATE POLICY read_all ON ebr.trigger_version FOR SELECT USING (true);

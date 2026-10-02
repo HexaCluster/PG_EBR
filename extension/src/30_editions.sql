@@ -40,11 +40,6 @@ LANGUAGE c SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS 'MODULE_PAT
 CREATE PROCEDURE ebr.enable_editions(p_schema name, types text[] DEFAULT NULL, force boolean DEFAULT false)
 LANGUAGE c SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'ebr_enable_editions';
 
--- Hook point for later milestones (existing triggers become ora$base trigger versions);
--- redefined in 70_triggers.sql.
-CREATE FUNCTION ebr._after_enable(p_schema name) RETURNS void
-LANGUAGE sql AS $$ SELECT $$;
-
 -- ALTER SESSION SET EDITION = name
 CREATE PROCEDURE ebr.set_edition(p_edition text, home name DEFAULT NULL)
 LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_set_edition';
@@ -59,11 +54,6 @@ LANGUAGE c SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS 'MODULE_PAT
 
 CREATE PROCEDURE ebr.revoke_use(p_edition text, p_grantee name)
 LANGUAGE c SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'ebr_revoke_use';
-
--- Hook point for later milestones: remove per-edition state that is not in the layer schemas
--- (trigger versions on base tables, markers); redefined in 70_triggers.sql.
-CREATE FUNCTION ebr._before_drop_edition(p_edition text) RETURNS void
-LANGUAGE sql AS $$ SELECT $$;
 
 -- R-31: own objects count, non-existent markers do not.
 CREATE FUNCTION ebr._edition_has_objects(p_edition text) RETURNS boolean
