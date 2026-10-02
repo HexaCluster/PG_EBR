@@ -1,0 +1,72 @@
+# Every pull request and every push to main: build the extension, install it, run the whole
+# pg_regress suite and the dump / restore test. A pull request that does not target main fails
+# the "target branch" check: merging it would land in another branch, not in main.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  target-branch:
+    name: Pull request targets main
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the base branch
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if [ "$BASE" != "main" ]; then
+            echo "::error::This pull request targets '$BASE', not main. Merged as it is, it would not reach main. Retarget it to main first."
+            exit 1
+          fi
+          echo "Targets main."
+
+  test:
+    name: Build and test (PostgreSQL ${{ matrix.pg }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: [18]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install PostgreSQL ${{ matrix.pg }} with server headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }}
+
+      - name: Keep only the PostgreSQL ${{ matrix.pg }} cluster and start it
+        run: |
+          pg_lsclusters -h | while read -r ver name rest; do
+            [ "$ver" = "${{ matrix.pg }}" ] || sudo pg_dropcluster --stop "$ver" "$name"
+          done
+          sudo pg_ctlcluster ${{ matrix.pg }} main start || true
+          pg_lsclusters
+          echo "PGPORT=$(pg_lsclusters -h | awk -v v=${{ matrix.pg }} '$1==v {print $3}')" >> "$GITHUB_ENV"
+          echo "/usr/lib/postgresql/${{ matrix.pg }}/bin" >> "$GITHUB_PATH"
+
+      - name: Superuser role for the runner (peer authentication, as on a database host)
+        run: sudo -u postgres createuser -p "$PGPORT" -s "$USER"
+
+      - name: Build, install, test suite, dump / restore
+        run: bash scripts/build_and_test.sh
+
+      - name: Keep logs and regression output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-pg${{ matrix.pg }}
+          path: |
+            scripts/logs/
+            extension/test/out/
+          if-no-files-found: ignore

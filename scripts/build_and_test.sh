@@ -18,7 +18,8 @@ LOG="$LOGDIR/run_$STAMP.log"
   make -s clean >/dev/null 2>&1
   make -s 2>&1 | grep -iE "warning|error" | grep -v "^gcc"
   [ -f pg_ebr.so ] || { echo "BUILD FAILED"; exit 2; }
-  sudo make -s install || { echo "INSTALL FAILED"; exit 3; }
+  # sudo resets PATH: install with the same pg_config the build used
+  sudo make -s install PG_CONFIG="$(command -v pg_config)" || { echo "INSTALL FAILED"; exit 3; }
   # the library is loaded in every session, as in production (shared_preload_libraries there)
   export PGOPTIONS="-c session_preload_libraries=pg_ebr"
   if [ $# -gt 0 ]; then

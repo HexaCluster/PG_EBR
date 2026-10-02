@@ -138,6 +138,8 @@ bash scripts/build_and_test.sh                 # build, install, full suite, dum
 bash scripts/build_and_test.sh 30_triggers     # one test
 ```
 
+**Continuous integration.** `.github/workflows/ci.yml` runs on every pull request and every push to `main`. It installs PostgreSQL 18, then runs the same `scripts/build_and_test.sh`: build, install, the full suite and the dump / restore test. A failing test fails the check. A second check, "Pull request targets main", fails for a pull request whose base is another branch, because merging it would not reach `main`.
+
 | Test | Covers |
 |---|---|
 | `01` | The edition tree: root, children, one child per edition, names |
