@@ -50,7 +50,7 @@ app      employees (view), get_phone(), report()     <- root edition objects
 - **Session edition:** `ebr.set_edition('v3')` writes that `search_path` for every enabled schema, home schema first, and keeps entries that pg_ebr does not manage (such as `public`) at the end.
 - **Current edition:** `ebr.current_edition()` is always derived from `search_path`, never stored separately (D-003). The edition the session reports and the objects it actually uses therefore cannot disagree, even after a manual `SET search_path`.
 - **Late binding:** PL/pgSQL and string-bodied SQL functions resolve names when they run. An inherited function running in v3 therefore calls the v3 versions of whatever it uses, as Oracle does.
-- **Root layer:** keeping the root edition's objects in `S` itself means enabling editions on an existing (for example migrated) schema moves nothing and breaks no existing reference. The cost is limitation L-01: a schema-qualified name (`app.get_phone()`) always means the root version.
+- **Root layer:** keeping the root edition's objects in `S` itself means enabling editions on an existing (for example migrated) schema moves nothing and breaks no existing reference. In plain PostgreSQL a schema-qualified name (`app.get_phone()`) would then always mean the root version. The post_parse_analyze hook (section 7b) makes such references follow the session's edition for functions, procedures and views; for types it remains limitation L-01.
 
 ## 3. Statements
 
@@ -104,7 +104,7 @@ When pg_ebr runs DDL of its own, it sets the transaction-local flag `ebr.interna
 | Dropped object | Marker | What a user sees |
 |---|---|---|
 | Function or procedure | Same signature, body raises | `function f() does not exist` (SQLSTATE 42883) |
-| View | View over a set-returning function that raises | `relation "v" does not exist` (42P01) |
+| View | View with the same columns, over a set-returning function that raises | `relation "v" does not exist` (42P01) |
 | Type | Shell type | `type "t" is only a shell` (42704, L-04) |
 
 - Markers are recorded in `ebr.nonexistent`.
@@ -178,6 +178,23 @@ The library installs two hooks. They are active while `ebr.hooks` is on, which i
 - take every decision through a SQL helper, so C only routes (D-024).
 
 With `ebr.hooks = off`, the event triggers underneath stay in force as the safety net: they refuse changes to inherited objects instead of copying them.
+
+**ProcessUtility hook**
+- `DROP TRIGGER t ON tab` with a logical name becomes `ebr.drop_trigger` (`IF EXISTS` included). Physical names still go through the event triggers.
+- `ALTER TABLE tab ENABLE / DISABLE TRIGGER t` is translated to the current edition's physical trigger, actualizing an inherited version first (Oracle R-12, E06 6.5).
+- `ALTER FUNCTION / PROCEDURE`, `ALTER VIEW`, `COMMENT ON`, `ALTER ... OWNER TO` and `GRANT / REVOKE` resolve their target first. An inherited editioned object is actualized into the current edition, and the original statement then runs against the copy.
+- A schema-qualified `GRANT` / `REVOKE` that names another edition's version is refused, because the change would leak into that edition.
+
+**post_parse_analyze hook (R-10)**
+- After PostgreSQL resolves a query, references to editioned functions, procedures (`CALL`) and views that resolved to the root version in a base schema are replaced by the version the session's edition sees. This covers schema-qualified names, inside inherited PL/pgSQL code too.
+- Prepared statements are re-analysed by PostgreSQL when `search_path` changes, and follow the new edition.
+- The replacement needs the same column shape (views) or result type (functions), otherwise an error asks for the unqualified name. Analysis has already fixed column positions and types.
+- An object dropped in the edition gives "does not exist".
+- Explicit layer names (`"app$v2".f()`) are left alone (D-025).
+- Resolutions are cached per session and cleared on any function or relation change.
+- Not covered: types and casts in qualified form (L-01).
+
+**Cached plans (L-21 resolved).** When a new version or a marker covers an object, the covered version is recorded. At the end of pg_ebr's processing, PostgreSQL's ordinary invalidation for it is sent. Every backend then re-plans the cached plans that used it (prepared statements, PL/pgSQL), and the re-plan resolves to the new version. The sending is deferred because PostgreSQL refuses new subtransactions while invalidations are pending.
 
 ## 8. Crossedition triggers and editioning views
 
@@ -327,7 +344,6 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | L-18 | Restore needs `PGOPTIONS='-c ebr.internal=on'` and `CALL ebr.after_restore()` | See the README |
 | L-19 | `ebr.internal` (pg_ebr's own DDL marker) can be set by a session; it only bypasses pg_ebr's DDL placement rules for objects that session may change anyway | None needed: not a security boundary |
 | L-20 | The hooks apply from the first statement only when the library is preloaded | `shared_preload_libraries` (or `session_preload_libraries`) |
-| L-21 | A plan cached before a new version appeared keeps the old version until invalidated or the edition changes | Switch edition or reconnect after a release |
 
 ## 13. How it is built and tested
 

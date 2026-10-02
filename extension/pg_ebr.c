@@ -50,6 +50,8 @@
 #include "utils/regproc.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "access/table.h"
+#include "access/xact.h"
 #include "access/htup_details.h"
 #include "parser/parse_func.h"
 #include "parser/parse_type.h"
@@ -346,6 +348,70 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(memo[id] == 1);
 }
 
+
+/* -------------------------------------------------------------------------------------------
+ * Plan invalidation (L-21). ebr._invalidate_plans(classid, objid) records an object version that
+ * a newer version (or a marker) now covers in an edition; ebr._flush_plan_invalidations() sends
+ * the invalidation PostgreSQL itself sends when an object changes, so every backend re-plans the
+ * cached plans that used it. Sending is deferred to the end of pg_ebr's processing because
+ * PostgreSQL refuses to start a subtransaction while invalidations are pending, and re-binding
+ * dependents uses subtransactions.
+ * -----------------------------------------------------------------------------------------*/
+#define MAX_PENDING_INVAL 256
+static int	n_pending_inval = 0;
+static Oid	pending_classid[MAX_PENDING_INVAL];
+static Oid	pending_objid[MAX_PENDING_INVAL];
+
+PG_FUNCTION_INFO_V1(ebr_invalidate_plans);
+
+Datum
+ebr_invalidate_plans(PG_FUNCTION_ARGS)
+{
+	if (n_pending_inval < MAX_PENDING_INVAL)
+	{
+		pending_classid[n_pending_inval] = PG_GETARG_OID(0);
+		pending_objid[n_pending_inval] = PG_GETARG_OID(1);
+		n_pending_inval++;
+	}
+	else
+		CacheInvalidateRelcacheAll();	/* too many: re-plan everything */
+	PG_RETURN_VOID();
+}
+
+PG_FUNCTION_INFO_V1(ebr_flush_plan_invalidations);
+
+Datum
+ebr_flush_plan_invalidations(PG_FUNCTION_ARGS)
+{
+	int			n = n_pending_inval;
+
+	n_pending_inval = 0;
+	for (int i = 0; i < n; i++)
+	{
+		Oid			classid = pending_classid[i];
+		Oid			objid = pending_objid[i];
+
+		if (classid == RelationRelationId)
+		{
+			if (get_rel_name(objid) != NULL)
+				CacheInvalidateRelcacheByRelid(objid);
+		}
+		else if (classid == ProcedureRelationId || classid == TypeRelationId)
+		{
+			HeapTuple	tup = SearchSysCache1(classid == ProcedureRelationId ? PROCOID : TYPEOID, ObjectIdGetDatum(objid));
+
+			if (HeapTupleIsValid(tup))
+			{
+				Relation	rel = table_open(classid, AccessShareLock);
+
+				CacheInvalidateHeapTuple(rel, tup, NULL);
+				table_close(rel, AccessShareLock);
+				ReleaseSysCache(tup);
+			}
+		}
+	}
+	PG_RETURN_VOID();
+}
 
 /* -------------------------------------------------------------------------------------------
  * fmgr hook: track crossedition trigger bodies (R-28, D-026)

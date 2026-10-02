@@ -4,7 +4,7 @@
 
 pg_ebr lets several versions of an application's database code (views, functions, procedures, types and triggers) live side by side in one database. Each session chooses its *edition*. Tables stay shared, and crossedition triggers keep old and new column layouts in step while both application versions run. This is the Oracle technique for online application upgrades, and pg_ebr brings it to PostgreSQL:
 
-- no changes to PostgreSQL source code and no new hooks;
+- no changes to PostgreSQL source code; only hooks and extension APIs that PostgreSQL already provides;
 - a C library (`pg_ebr.so`) for the per-row hot path and the hooks, plus SQL and PL/pgSQL;
 - standard `CREATE EXTENSION pg_ebr`.
 
@@ -36,7 +36,8 @@ Oracle applications that use EBR depend on editions for zero-downtime releases: 
 How it works, in one paragraph:
 - **Editions:** each edition is a layer of schemas (`app$v2` on top of `app`), and a session's edition is its `search_path`.
 - **Native DDL:** event triggers give native DDL the EBR behaviour. Objects are placed in the right edition, other editions' copies are protected, drops apply per edition, and views that depend on a redefined object are rebound.
-- **Triggers:** trigger versions on the shared tables decide whether they fire through a `WHEN` condition.
+- **Triggers:** trigger versions on the shared tables decide whether they fire through a `WHEN` condition, evaluated by the C library from a cached copy of the registry.
+- **Hooks:** two existing PostgreSQL hooks let native statements use the logical trigger names, copy inherited objects into the edition on `ALTER` / `GRANT`, and make schema-qualified names follow the edition. Cached plans are refreshed when a new version appears.
 
 See [Design.md](Design.md) for the full design.
 
@@ -120,9 +121,9 @@ This sequence is Oracle's classic EBR example (splitting a phone number column).
 
 ### Writing edition-friendly code
 
-- Refer to editioned objects without a schema prefix (`phone_of(1)`, not `app.phone_of(1)`). A schema-qualified name always means the root edition's version.
-- Do not give editioned functions their own `SET search_path`.
-- `SELECT * FROM ebr.lint();` lists code that breaks either rule.
+- Schema-qualified references to functions, procedures and views follow the session's edition (with the hooks, the default). For types, refer to them without the schema prefix: a qualified type name means the root edition's version.
+- Do not give editioned functions their own `SET search_path`: it fixes the edition they resolve names in.
+- `SELECT * FROM ebr.lint();` lists code with qualified references and fixed `search_path` settings for review.
 - Never backfill with a plain `UPDATE` from the new edition: it fires the reverse trigger. Use `ebr.apply_crossedition_trigger`.
 
 ## Testing
@@ -135,19 +136,34 @@ bash scripts/build_and_test.sh                 # build, install, full suite, dum
 bash scripts/build_and_test.sh 30_triggers     # one test
 ```
 
-| Tests | Cover |
+| Test | Covers |
 |---|---|
-| `01` to `06` | Editions, enabling schemas, session and default edition, USE, drop and retire, dictionary |
-| `10` to `16` | Editioned DDL, relocation of tables, protection of inherited objects, per-edition drops, actualization, privileges, editioned-dependency rule |
+| `01` | The edition tree: root, children, one child per edition, names |
+| `02` | Enabling a schema for editions, editionable types |
+| `03` | Switching the session edition; the edition follows `search_path` |
+| `04` | Database and role default editions, USE privilege |
+| `05` | Dropping a leaf edition, retiring the root |
+| `06` | Dictionary views and `ebr.sys_context` |
+| `10` | Native DDL lands in the current edition; other editions are protected |
+| `11` | Tables, sequences, indexes and materialized views stay shared |
+| `12` | With the hooks off, the event triggers refuse changes to inherited objects |
+| `13` | Drops per edition (non-existent markers) and re-creation |
+| `14` | Explicit actualization of views, functions, procedures and types |
+| `15` | Privileges carried over to a new version |
+| `16` | Shared objects may not depend on editioned ones (ORA-38818) |
 | `20` | Re-binding of dependent views and SQL-standard functions |
 | `30` | Editioned triggers |
-| `40`, `41` | Editioning views, crossedition triggers |
+| `40` | Editioning views |
+| `41` | Crossedition triggers and applying them to existing rows |
 | `50` | The full Oracle upgrade scenario, replayed with concurrent sessions |
-| `60`, `61` | Lint, uninstall |
+| `60` | Lint |
+| `61` | Uninstall |
 | `62` | Dispatch cache follows changes made by other sessions |
 | `63` | Editioned DDL by an ordinary (non-superuser) schema owner; no tampering by other roles |
-| `64`, `65` | Hooks: trigger DDL by name, implicit actualization, schema-qualified names |
+| `64` | Hooks: trigger DDL by name, implicit actualization |
+| `65` | Hooks: schema-qualified names follow the edition |
 | `66` | A session cannot switch triggers off through settings |
+| `67` | Cached plans and other sessions pick up a new version or a drop in their edition |
 | `scripts/test_dump_restore.sh` | `pg_dump` then `pg_restore` into a new database; the restored database must behave identically |
 
 A result becomes an expected output only after review, through `scripts/accept.sh <test>`. That script refuses any result containing a failure.
