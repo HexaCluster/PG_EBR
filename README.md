@@ -28,6 +28,7 @@ Oracle applications that use EBR depend on editions for zero-downtime releases: 
 | `DROP` in one edition (NON-EXISTENT) | Native `DROP` or `CALL ebr.drop_object(...)`. The object disappears in that edition only |
 | Editioned triggers | Native `CREATE TRIGGER`. Each edition fires its own versions |
 | `CREATE EDITIONING VIEW` | `CALL ebr.create_editioning_view($$CREATE VIEW ...$$)` |
+| Triggers on an editioning view | Native `CREATE TRIGGER ... ON <view> FOR EACH ROW`. Fires only for DML through the view and sees the view's columns |
 | Forward / reverse crossedition triggers | `CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER ...$$)` |
 | `DBMS_SQL.PARSE(... apply_crossedition_trigger)` | `CALL ebr.apply_crossedition_trigger('table', 'trigger' [, batch_size => n])` |
 | `DROP EDITION` (leaf), retire the root | `CALL ebr.drop_edition('v2' [, cascade => true])` |
@@ -155,6 +156,7 @@ bash scripts/build_and_test.sh 30_triggers     # one test
 | `30` | Editioned triggers |
 | `40` | Editioning views |
 | `41` | Crossedition triggers and applying them to existing rows |
+| `42` | Row triggers on editioning views: view columns, only for DML through the view, per edition |
 | `50` | The full Oracle upgrade scenario, replayed with concurrent sessions |
 | `60` | Lint |
 | `61` | Uninstall |
@@ -196,7 +198,7 @@ DROP EXTENSION pg_ebr;
 
 - Schema-qualified references follow the edition for functions, procedures and views; types and casts not yet.
 - Not available on managed PostgreSQL services (custom C extensions required).
-- Row-level triggers on editioning views are not supported (PostgreSQL does not allow them on views). Statement-level triggers are.
+- Row triggers on editioning views cannot have `WHEN` conditions, be constraint triggers or use transition tables.
 - No `FOLLOWS` / `PRECEDES` trigger clauses, and no per-object `NONEDITIONABLE`.
 - Dropping a column that old-edition views still use needs `CASCADE`. Retire the old edition first.
 - No packages, synonyms or libraries (PostgreSQL has no such objects).

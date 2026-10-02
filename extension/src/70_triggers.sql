@@ -18,6 +18,7 @@ CREATE TABLE ebr.trigger_version (
     physical_name name,
     trigger_oid   oid,
     nonexistent   boolean NOT NULL DEFAULT false,
+    ev_view_name  name,                -- set for row triggers declared on an editioning view (R-21)
     UNIQUE (table_oid, trigger_name, edition_name)
 );
 CREATE INDEX trigger_version_lookup ON ebr.trigger_version (table_oid, trigger_name);
@@ -397,7 +398,8 @@ SELECT tv.schema_name AS owner,
        CASE tv.kind WHEN 'regular' THEN 'NO' ELSE upper(tv.kind) END AS crossedition,
        CASE WHEN tv.nonexistent THEN 'NON-EXISTENT' WHEN tg.tgenabled = 'D' THEN 'DISABLED' ELSE 'ENABLED' END AS status,
        tv.physical_name,
-       tv.version_id
+       tv.version_id,
+       tv.ev_view_name AS editioning_view
 FROM ebr.trigger_version tv
 LEFT JOIN pg_trigger tg ON tg.oid = tv.trigger_oid
 LEFT JOIN pg_class c ON c.oid = tv.table_oid;

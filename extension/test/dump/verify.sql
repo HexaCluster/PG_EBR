@@ -4,7 +4,7 @@
 SET client_min_messages = notice;
 SELECT edition_name, parent_edition_name, usable, is_default FROM ebr.editions ORDER BY edition_id;
 SELECT owner, object_name, object_type, arguments, edition_name, status FROM ebr.objects_ae ORDER BY 1, 2, 5, 3;
-SELECT table_name, trigger_name, edition_name, crossedition, status FROM ebr.triggers_ae ORDER BY 1, 2, 3;
+SELECT table_name, editioning_view, trigger_name, edition_name, crossedition, status FROM ebr.triggers_ae ORDER BY 1, 3, 4;
 SELECT owner, view_name, table_name, edition_name, read_only FROM ebr.editioning_views_ae ORDER BY 1, 2, 4;
 SELECT * FROM ebr.use_grant ORDER BY 1, 2;
 SELECT ebr.search_path_for('v3');
@@ -13,7 +13,7 @@ CALL ebr.set_edition('v2');
 SELECT id, phone, tag FROM dir ORDER BY id;
 DO $$ BEGIN PERFORM gone(); RAISE EXCEPTION 'gone() should not exist in v2'; EXCEPTION WHEN undefined_function THEN RAISE NOTICE 'gone() is non-existent in v2'; END $$;
 BEGIN;
-INSERT INTO emp (id, cc, local) VALUES (10, '+44', '999');
+INSERT INTO emp (id, cc, local) VALUES (10, '+44', 'abc');   -- emp_up (row trigger on the editioning view) upper-cases local
 SELECT id, phone, cc, local FROM emp_ WHERE id = 10;
 SELECT msg FROM log_ WHERE msg LIKE '% 10';
 ROLLBACK;

@@ -236,3 +236,66 @@ BEGIN
     END LOOP;
     RAISE NOTICE 'crossedition trigger % applied to % rows of %', p_trigger, v_total, p_table;
 END $$;
+
+-- ---------------------------------------------------------------------------------------------
+-- Row triggers on editioning views (Oracle R-21, E08). PostgreSQL refuses row-level BEFORE /
+-- AFTER triggers on views, so the ProcessUtility hook (pg_ebr.c) sends CREATE TRIGGER ... ON
+-- <editioning view> FOR EACH ROW here. The trigger is created on the base table, executing the
+-- C wrapper ebr._ev_trigger, which fires only for DML through the editioning view and converts
+-- rows to the view's columns and back. It is an ordinary trigger version (editioned, per
+-- edition), marked with the view's name.
+-- ---------------------------------------------------------------------------------------------
+
+-- C: for each column of an editioning view (by position), the base table column it projects.
+CREATE FUNCTION ebr._ev_column_map(p_view oid) RETURNS integer[]
+LANGUAGE c STABLE STRICT AS 'MODULE_PATHNAME', 'ebr_ev_column_map';
+
+-- C trigger wrapper: arguments are the user's trigger function (regprocedure text) and then the
+-- user's own trigger arguments.
+CREATE FUNCTION ebr._ev_trigger() RETURNS trigger
+LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_ev_trigger';
+
+CREATE FUNCTION ebr._create_ev_trigger(p_view oid, p_name name, p_before boolean, p_events integer,
+                                       p_columns text[], p_function oid, p_args text[], p_replace boolean)
+RETURNS void LANGUAGE plpgsql AS $$
+DECLARE
+    v_table regclass := (SELECT table_oid FROM ebr.editioning_view WHERE view_oid = p_view);
+    v_map integer[] := ebr._ev_column_map(p_view);
+    v_events text[] := '{}';
+    v_cols text;
+BEGIN
+    IF v_table IS NULL THEN
+        PERFORM ebr._raise('42809', format('%s is not an editioning view', p_view::regclass));
+    END IF;
+    IF (p_events & 4) <> 0 THEN v_events := v_events || 'INSERT'::text; END IF;
+    IF (p_events & 16) <> 0 THEN
+        IF p_columns IS NOT NULL AND cardinality(p_columns) > 0 THEN
+            -- UPDATE OF view columns becomes UPDATE OF the table columns they project
+            SELECT string_agg(quote_ident(ta.attname), ', ' ORDER BY va.attnum) INTO v_cols
+            FROM pg_attribute va
+            JOIN pg_attribute ta ON ta.attrelid = v_table AND ta.attnum = v_map[va.attnum]
+            WHERE va.attrelid = p_view AND va.attname = ANY (p_columns);
+            IF v_cols IS NULL OR cardinality(p_columns) <> (SELECT count(*) FROM pg_attribute WHERE attrelid = p_view AND attname = ANY (p_columns)) THEN
+                PERFORM ebr._raise('42703', 'UPDATE OF names a column that is not in the editioning view');
+            END IF;
+            v_events := v_events || ('UPDATE OF ' || v_cols)::text;
+        ELSE
+            v_events := v_events || 'UPDATE'::text;
+        END IF;
+    END IF;
+    IF (p_events & 8) <> 0 THEN v_events := v_events || 'DELETE'::text; END IF;
+    IF cardinality(v_events) = 0 THEN
+        PERFORM ebr._raise('0A000', 'row triggers on editioning views support INSERT, UPDATE and DELETE');
+    END IF;
+    EXECUTE format('CREATE %sTRIGGER %I %s %s ON %s FOR EACH ROW EXECUTE FUNCTION ebr._ev_trigger(%s)',
+                   CASE WHEN p_replace THEN 'OR REPLACE ' ELSE '' END, p_name,
+                   CASE WHEN p_before THEN 'BEFORE' ELSE 'AFTER' END, array_to_string(v_events, ' OR '), v_table,
+                   array_to_string(ARRAY[quote_literal(p_function::regprocedure::text)]
+                                   || ARRAY(SELECT quote_literal(a) FROM unnest(coalesce(p_args, '{}')) a), ', '));
+    UPDATE ebr.trigger_version SET ev_view_name = (SELECT relname FROM pg_class WHERE oid = p_view)
+    WHERE version_id = current_setting('ebr._last_version')::integer;
+END $$;
+
+-- The base table of an editioning view (for DROP TRIGGER name ON view).
+CREATE FUNCTION ebr._ev_base_table(p_view oid) RETURNS oid
+LANGUAGE sql STABLE AS $$ SELECT table_oid FROM ebr.editioning_view WHERE view_oid = p_view $$;
