@@ -13,7 +13,10 @@
  *     command. CacheRegisterRelcacheCallback is an existing extension API, not a new hook.
  *   - session edition: recomputed when search_path or the current user changes (the PL/pgSQL
  *     version derives it from current_schemas(), which depends on both).
- *   - ebr.xt_context and ebr.apply_trigger are read on every call (cheap GUC lookups).
+ *   - the crossedition context (R-28) and apply mode (R-29) live in this library, not in session
+ *     settings, so a session cannot fake them (limitation L-19): crossedition trigger bodies are tracked
+ *     with the fmgr hook (an existing hook), and apply mode is held by ebr._native_apply() while
+ *     it runs its own UPDATE. The settings ebr.xt_context / ebr.apply_trigger are ignored here.
  *
  * 2. A ProcessUtility hook (an existing PostgreSQL hook), active when ebr.native_hooks = on:
  *   - DROP TRIGGER name ON table and ALTER TABLE ... ENABLE / DISABLE TRIGGER name accept the
@@ -53,6 +56,7 @@
 #include "parser/parse_func.h"
 #include "parser/parse_type.h"
 #include "tcop/utility.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
 #include "utils/inval.h"
@@ -88,6 +92,21 @@ static int32 max_id = -1;
 static Version **by_id = NULL;
 static int *group_start = NULL;
 static int *group_len = NULL;
+
+/* crossedition trigger functions: oid -> (kind, edition) */
+static int	n_xfuncs = 0;
+static Oid *xfunc_oid = NULL;
+static char *xfunc_kind = NULL;
+static int *xfunc_ed = NULL;
+
+/* context stack, pushed by the fmgr hook while a crossedition body runs */
+#define MAX_XT_DEPTH 64
+static int	xt_depth = 0;
+static char xt_kind[MAX_XT_DEPTH];
+static int	xt_ed[MAX_XT_DEPTH];
+
+/* apply mode: the version being applied by ebr._native_apply(), or -1 */
+static int32 apply_version = -1;
 
 static char *sess_path = NULL;
 static Oid	sess_user = InvalidOid;
@@ -149,6 +168,7 @@ load_cache(void)
 	sess_path = NULL;
 	sess_ed = -1;
 	memo = NULL;
+	n_xfuncs = 0;
 
 	/* an invalidation arriving while we load clears this again, forcing a reload */
 	loaded = true;
@@ -213,6 +233,26 @@ load_cache(void)
 				max_id = v->id;
 		}
 	}
+	ret = SPI_execute("SELECT DISTINCT ON (tg.tgfoid) tg.tgfoid, tv.kind, tv.edition_name "
+					  "FROM ebr.trigger_version tv JOIN pg_trigger tg ON tg.oid = tv.trigger_oid "
+					  "WHERE tv.kind <> 'regular' AND NOT tv.nonexistent ORDER BY tg.tgfoid, tv.version_id", true, 0);
+	if (ret != SPI_OK_SELECT)
+		elog(ERROR, "pg_ebr_native: cannot read crossedition functions");
+	n_xfuncs = (int) SPI_processed;
+	xfunc_oid = MemoryContextAllocZero(cache_cxt, sizeof(Oid) * Max(n_xfuncs, 1));
+	xfunc_kind = MemoryContextAllocZero(cache_cxt, sizeof(char) * Max(n_xfuncs, 1));
+	xfunc_ed = MemoryContextAllocZero(cache_cxt, sizeof(int) * Max(n_xfuncs, 1));
+	for (int i = 0; i < n_xfuncs; i++)
+	{
+		bool		isnull;
+		char	   *kind = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2);
+		char	   *ed = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 3);
+
+		xfunc_oid[i] = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull));
+		xfunc_kind[i] = strcmp(kind, "forward") == 0 ? 'f' : 'v';
+		xfunc_ed[i] = ed_index(ed);
+	}
+
 	by_id = MemoryContextAllocZero(cache_cxt, sizeof(Version *) * (max_id + 1 > 0 ? max_id + 1 : 1));
 	for (int i = 0; i < n_versions; i++)
 		by_id[versions[i].id] = &versions[i];
@@ -251,8 +291,6 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 {
 	int32		id = PG_GETARG_INT32(0);
 	Version    *v;
-	const char *ctx;
-	const char *apply;
 
 	if (!loaded)
 		load_cache();
@@ -260,13 +298,11 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 	if (v == NULL || v->nonexistent)
 		PG_RETURN_BOOL(false);
 
-	/* R-28: DML issued from a crossedition trigger body */
-	ctx = GetConfigOption("ebr.xt_context", true, false);
-	if (ctx != NULL && ctx[0] != '\0')
+	/* R-28: DML issued from a crossedition trigger body (context from the fmgr hook) */
+	if (xt_depth > 0)
 	{
-		const char *colon = strchr(ctx, ':');
-		char		kind = (strncmp(ctx, "forward", 7) == 0) ? 'f' : 'v';
-		int			ctx_ed = colon ? ed_index(colon + 1) : -1;
+		char		kind = xt_kind[xt_depth - 1];
+		int			ctx_ed = xt_ed[xt_depth - 1];
 
 		if (v->kind == 'r' || v->kind != kind || ctx_ed < 0)
 			PG_RETURN_BOOL(false);
@@ -276,10 +312,9 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(v->edition != ctx_ed && chain_pos(v->edition, ctx_ed) >= 0);
 	}
 
-	/* R-29: while a forward trigger is being applied, only it fires */
-	apply = GetConfigOption("ebr.apply_trigger", true, false);
-	if (apply != NULL && apply[0] != '\0')
-		PG_RETURN_BOOL(pg_strtoint32(apply) == id);
+	/* R-29: while ebr._native_apply() runs, only the applied trigger fires */
+	if (apply_version >= 0)
+		PG_RETURN_BOOL(apply_version == id);
 
 	refresh_session();
 	if (sess_ed < 0)
@@ -313,6 +348,153 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(memo[id] == 1);
 }
 
+
+/* -------------------------------------------------------------------------------------------
+ * fmgr hook: track crossedition trigger bodies (limitation L-19, D-026)
+ * -----------------------------------------------------------------------------------------*/
+
+static needs_fmgr_hook_type prev_needs_fmgr_hook = NULL;
+static fmgr_hook_type prev_fmgr_hook = NULL;
+
+static int
+xfunc_index(Oid fn)
+{
+	for (int i = 0; i < n_xfuncs; i++)
+		if (xfunc_oid[i] == fn)
+			return i;
+	return -1;
+}
+
+static bool
+ebr_needs_fmgr_hook(Oid fn)
+{
+	if (prev_needs_fmgr_hook && prev_needs_fmgr_hook(fn))
+		return true;
+	/* fail safe: without a loaded cache no context is pushed, so regular triggers still fire */
+	return loaded && xfunc_index(fn) >= 0;
+}
+
+static void
+ebr_fmgr_hook(FmgrHookEventType event, FmgrInfo *flinfo, Datum *private)
+{
+	int			i = loaded ? xfunc_index(flinfo->fn_oid) : -1;
+
+	if (i >= 0)
+	{
+		if (event == FHET_START && xt_depth < MAX_XT_DEPTH)
+		{
+			xt_kind[xt_depth] = xfunc_kind[i];
+			xt_ed[xt_depth] = xfunc_ed[i];
+			xt_depth++;
+			*private = Int32GetDatum(1);
+		}
+		else if ((event == FHET_END || event == FHET_ABORT) && DatumGetInt32(*private) == 1 && xt_depth > 0)
+		{
+			xt_depth--;
+			*private = Int32GetDatum(0);
+		}
+	}
+	if (prev_fmgr_hook)
+		(*prev_fmgr_hook) (event, flinfo, private);
+}
+
+/*
+ * ebr._native_apply(version_id, batch_size, after): apply a forward crossedition trigger to the
+ * rows of its table (R-29). The UPDATE is built here from the registry and the catalogs, never
+ * taken from the caller, and runs with the caller's privileges; apply mode is held in this
+ * library only while it runs. Returns {last key, rows}; without batch_size the whole table.
+ */
+PG_FUNCTION_INFO_V1(ebr_native_apply);
+
+Datum
+ebr_native_apply(PG_FUNCTION_ARGS)
+{
+	int32		version = PG_GETARG_INT32(0);
+	int32		batch = PG_ARGISNULL(1) ? 0 : PG_GETARG_INT32(1);
+	char	   *after = PG_ARGISNULL(2) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(2));
+	Version    *v;
+	Oid			relid;
+	char	   *rel;
+	char	   *col;
+	char	   *pk = NULL;
+	char	   *pktype = NULL;
+	char	   *sql;
+	char	   *last = NULL;
+	char	   *count = NULL;
+	Datum		elems[2];
+	MemoryContext caller = CurrentMemoryContext;
+
+	if (!loaded)
+		load_cache();
+	v = (version >= 0 && version <= max_id) ? by_id[version] : NULL;
+	if (v == NULL || v->kind != 'f' || v->nonexistent)
+		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT), errmsg("trigger version %d is not a forward crossedition trigger", version)));
+	relid = v->table;
+	rel = quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid));
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "pg_ebr_native: SPI_connect failed");
+	{
+		Oid			types[1] = {OIDOID};
+		Datum		values[1] = {ObjectIdGetDatum(relid)};
+
+		SPI_execute_with_args("SELECT attname::text FROM pg_attribute WHERE attrelid = $1 AND attnum > 0 "
+							  "AND NOT attisdropped AND attgenerated = '' AND attidentity <> 'a' ORDER BY attnum LIMIT 1",
+							  1, types, values, NULL, true, 1);
+		if (SPI_processed != 1)
+			elog(ERROR, "pg_ebr_native: no updatable column");
+		col = MemoryContextStrdup(caller, SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1));
+		if (batch > 0)
+		{
+			SPI_execute_with_args("SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) FROM pg_index i "
+								  "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] "
+								  "WHERE i.indrelid = $1 AND i.indisprimary AND i.indnatts = 1",
+								  1, types, values, NULL, true, 1);
+			if (SPI_processed != 1)
+				ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+								errmsg("batched apply needs a single-column primary key on %s", rel)));
+			pk = MemoryContextStrdup(caller, SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1));
+			pktype = MemoryContextStrdup(caller, SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2));
+		}
+	}
+	if (batch > 0)
+		sql = psprintf("WITH b AS (SELECT %s AS k FROM %s WHERE %s ORDER BY 1 LIMIT %d), "
+					   "u AS (UPDATE %s t SET %s = t.%s FROM b WHERE t.%s = b.k RETURNING t.%s AS k) "
+					   "SELECT max(k)::text, count(*)::text FROM u",
+					   quote_identifier(pk), rel,
+					   after ? psprintf("%s > %s::%s", quote_identifier(pk), quote_literal_cstr(after), pktype) : "true",
+					   batch, rel, quote_identifier(col), quote_identifier(col), quote_identifier(pk), quote_identifier(pk));
+	else
+		sql = psprintf("WITH u AS (UPDATE %s SET %s = %s RETURNING 1) SELECT NULL::text, count(*)::text FROM u",
+					   rel, quote_identifier(col), quote_identifier(col));
+
+	apply_version = version;
+	PG_TRY();
+	{
+		if (SPI_execute(sql, false, 0) != SPI_OK_SELECT)
+			elog(ERROR, "pg_ebr_native: apply failed");
+		last = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+		count = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2);
+		last = last ? MemoryContextStrdup(caller, last) : NULL;
+		count = MemoryContextStrdup(caller, count ? count : "0");
+	}
+	PG_FINALLY();
+	{
+		apply_version = -1;
+	}
+	PG_END_TRY();
+	SPI_finish();
+
+	elems[0] = last ? CStringGetTextDatum(last) : (Datum) 0;
+	elems[1] = CStringGetTextDatum(count);
+	{
+		bool		nulls[2] = {last == NULL, false};
+		int			dims[1] = {2};
+		int			lbs[1] = {1};
+
+		PG_RETURN_ARRAYTYPE_P(construct_md_array(elems, nulls, 1, dims, lbs, TEXTOID, -1, false, TYPALIGN_INT));
+	}
+}
 
 /* -------------------------------------------------------------------------------------------
  * ProcessUtility hook
@@ -889,6 +1071,10 @@ _PG_init(void)
 							 NULL, &native_hooks, false, PGC_SUSET, 0, NULL, NULL, NULL);
 	prev_ProcessUtility = ProcessUtility_hook;
 	ProcessUtility_hook = ebr_ProcessUtility;
+	prev_needs_fmgr_hook = needs_fmgr_hook;
+	needs_fmgr_hook = ebr_needs_fmgr_hook;
+	prev_fmgr_hook = fmgr_hook;
+	fmgr_hook = ebr_fmgr_hook;
 	prev_post_parse_analyze = post_parse_analyze_hook;
 	post_parse_analyze_hook = ebr_post_parse_analyze;
 	CacheRegisterSyscacheCallback(PROCOID, resolve_inval_syscache, (Datum) 0);

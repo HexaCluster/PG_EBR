@@ -154,6 +154,7 @@ bash scripts/build_and_test.sh 30_triggers     # one test
 | `50` | The full Oracle upgrade scenario, replayed with concurrent sessions |
 | `60`, `61` | Lint, uninstall |
 | `62` | C dispatch, including cache invalidation across sessions |
+| `66` | With the C dispatch, faked context settings cannot suppress triggers |
 | `63` | Editioned DDL by an ordinary (non-superuser) schema owner; no tampering by other roles |
 | `64`, `65` | Hooks: native trigger DDL, implicit actualization, schema-qualified names |
 | `scripts/test_dump_restore.sh` | `pg_dump` then `pg_restore` into a new database; the restored database must behave identically |
@@ -169,9 +170,9 @@ A result becomes an expected output only after review, through `scripts/accept.s
 
 | Edition check, per row and trigger version | PL/pgSQL | C |
 |---|---|---|
-| Bulk insert | 12.8 to 17.5 µs | 0.04 to 0.05 µs |
-| Bulk insert, 5 versions on the table | 81 µs | 0.56 µs |
-| Single-row inserts | 18.4 µs | 0.88 µs |
+| Bulk insert | 11.9 to 17.5 µs | 0.02 µs |
+| Bulk insert, 5 versions on the table | 76 to 81 µs | 0.33 µs |
+| Single-row inserts | 16.7 to 18.4 µs | 0.53 µs |
 
 ## Backup and restore
 
@@ -192,7 +193,7 @@ DROP EXTENSION pg_ebr;
 ## Known limitations
 
 - Without the hooks, schema-qualified references to editioned objects always mean the root edition's version. With the hooks, functions, procedures and views follow the edition; types and casts do not yet.
-- Security: pg_ebr passes trigger context through custom settings that any session can set, so a user allowed to run DML could suppress editioned triggers. Do not rely on editioned triggers to enforce security against such users until this context moves into the C library.
+- Security, without the C library: pg_ebr passes trigger context through custom settings that any session can set, so a user allowed to run DML could suppress editioned triggers. With the C dispatch (`ebr.set_native_dispatch(true)`) that context lives in the library and the settings are ignored. Use the C dispatch wherever editioned triggers enforce anything.
 - Row-level triggers on editioning views are not supported (PostgreSQL does not allow them on views). Statement-level triggers are.
 - No `FOLLOWS` / `PRECEDES` trigger clauses, and no per-object `NONEDITIONABLE`.
 - Without the hooks, `ALTER` and `COMMENT` on an inherited object are refused with a hint (use `CALL ebr.actualize(...)` first), and `GRANT` on an inherited object changes the parent's version.

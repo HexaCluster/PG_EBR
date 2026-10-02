@@ -1,0 +1,128 @@
+-- Limitation L-19: with the C dispatch, the trigger context cannot be faked by a session.
+-- The crossedition context comes from the fmgr hook of pg_ebr_native, apply mode from a C
+-- function; the settings ebr.xt_context and ebr.apply_trigger are ignored.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CALL ebr.set_native_dispatch(true);
+CALL
+CREATE SCHEMA app AUTHORIZATION regress_ebr_dev;
+CREATE SCHEMA
+CALL ebr.enable_editions('app');
+CALL
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.grant_use('v2', 'regress_ebr_dev');
+CALL
+SET ROLE regress_ebr_dev;
+SET
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE TABLE t (id int PRIMARY KEY, a int, b int);
+CREATE TABLE
+CREATE TABLE audit_ (msg text);
+CREATE TABLE
+CREATE FUNCTION audit_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+BEGIN INSERT INTO app.audit_ VALUES ('audit ' || NEW.id); RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE TRIGGER audit AFTER INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION audit_fn();
+CREATE TRIGGER
+CALL ebr.set_edition('v2');
+CALL
+CREATE FUNCTION fwd_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a * 2; RETURN NEW; END $$;
+CREATE FUNCTION
+CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER fwd BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION fwd_fn()$$);
+CALL
+GRANT USAGE ON SCHEMA app TO regress_ebr_app;
+GRANT
+GRANT INSERT, SELECT ON app.t TO regress_ebr_app;
+GRANT
+RESET ROLE;
+RESET
+-- a DML-only role tries to switch the triggers off
+SET ROLE regress_ebr_app;
+SET
+CALL ebr.set_edition('ora$base');
+CALL
+SET ebr.apply_trigger = '999';
+SET
+INSERT INTO app.t (id, a) VALUES (1, 10);
+INSERT 0 1
+RESET ebr.apply_trigger;
+RESET
+SET ebr.xt_context = 'forward:ora$base';
+SET
+INSERT INTO app.t (id, a) VALUES (2, 20);
+INSERT 0 1
+RESET ebr.xt_context;
+RESET
+RESET ROLE;
+RESET
+SELECT ebr_test.eq((SELECT string_agg(msg, ',' ORDER BY msg) FROM app.audit_), 'audit 1,audit 2', 'faked apply / crossedition settings do not suppress the audit trigger');
+                                    eq                                     
+---------------------------------------------------------------------------
+ ok: faked apply / crossedition settings do not suppress the audit trigger
+(1 row)
+
+SELECT ebr_test.eq((SELECT string_agg(id || ':' || b, ',' ORDER BY id) FROM app.t), '1:20,2:40', 'forward trigger fired for both rows from ora$base');
+                          eq                           
+-------------------------------------------------------
+ ok: forward trigger fired for both rows from ora$base
+(1 row)
+
+-- the real mechanisms still work
+SET ROLE regress_ebr_dev;
+SET
+CALL ebr.set_edition('v2');
+CALL
+DELETE FROM app.audit_;
+DELETE 2
+UPDATE app.t SET b = NULL;  -- from v2: neither forward (own edition) nor anything but audit fires
+UPDATE 2
+SELECT ebr_test.eq((SELECT count(*) FROM app.t WHERE b IS NULL)::int, 2, 'rows reset from v2');
+           eq           
+------------------------
+ ok: rows reset from v2
+(1 row)
+
+DELETE FROM app.audit_;
+DELETE 2
+CALL ebr.apply_crossedition_trigger('t', 'fwd');
+NOTICE:  crossedition trigger fwd applied to 2 rows of t
+CALL
+SELECT ebr_test.eq((SELECT string_agg(id || ':' || b, ',' ORDER BY id) FROM app.t), '1:20,2:40', 'apply runs the forward trigger');
+                 eq                 
+------------------------------------
+ ok: apply runs the forward trigger
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM app.audit_)::int, 0, 'only the applied trigger fired (R-29)');
+                    eq                     
+-------------------------------------------
+ ok: only the applied trigger fired (R-29)
+(1 row)
+
+UPDATE app.t SET b = NULL;
+UPDATE 2
+DELETE FROM app.audit_;
+DELETE 2
+CALL ebr.apply_crossedition_trigger('t', 'fwd', batch_size => 1);
+NOTICE:  crossedition trigger fwd applied to 2 rows of t
+CALL
+SELECT ebr_test.eq((SELECT string_agg(id || ':' || b, ',' ORDER BY id) FROM app.t), '1:20,2:40', 'batched apply runs the forward trigger');
+                     eq                     
+--------------------------------------------
+ ok: batched apply runs the forward trigger
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM app.audit_)::int, 0, 'batched: only the applied trigger fired');
+                     eq                      
+---------------------------------------------
+ ok: batched: only the applied trigger fired
+(1 row)
+
+RESET ROLE;
+RESET
+RESET search_path;
+RESET

@@ -223,6 +223,18 @@ BEGIN
     IF NOT FOUND THEN
         PERFORM ebr._raise('42704', format('forward crossedition trigger "%s" for table %s does not exist', p_trigger, p_table), 'ORA-04080');
     END IF;
+    IF ebr.native_dispatch() THEN
+        -- C dispatch: apply mode lives in the library, not in a session setting (limitation L-19)
+        LOOP
+            SELECT r[1], r[2]::bigint INTO v_last, v_n
+            FROM ebr._native_apply(v.version_id, batch_size, v_last) r;
+            v_total := v_total + v_n;
+            EXIT WHEN batch_size IS NULL OR v_n = 0;
+            COMMIT;
+        END LOOP;
+        RAISE NOTICE 'crossedition trigger % applied to % rows of %', p_trigger, v_total, p_table;
+        RETURN;
+    END IF;
     SELECT attname INTO v_col FROM pg_attribute
     WHERE attrelid = p_table AND attnum > 0 AND NOT attisdropped AND attgenerated = '' AND attidentity <> 'a'
     ORDER BY attnum LIMIT 1;
