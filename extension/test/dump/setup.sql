@@ -34,6 +34,8 @@ END $$;
 CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER fwd BEFORE INSERT OR UPDATE ON emp_ FOR EACH ROW EXECUTE FUNCTION fwd_fn()$$);
 CALL ebr.create_crossedition_trigger('reverse', $$CREATE TRIGGER rev BEFORE INSERT OR UPDATE ON emp_ FOR EACH ROW EXECUTE FUNCTION rev_fn()$$);
 CALL ebr.apply_crossedition_trigger('emp_', 'fwd');
+CREATE FUNCTION ev_up() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.local := upper(NEW.local); RETURN NEW; END $$;
+CREATE TRIGGER emp_up BEFORE INSERT ON emp FOR EACH ROW EXECUTE FUNCTION ev_up();   -- on the v2 editioning view
 CREATE OR REPLACE FUNCTION audit_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log_ VALUES ('audit v2 ' || NEW.id); RETURN NEW; END $$;
 CALL ebr.set_editioning_view_read_only('emp', false);
 CREATE ROLE regress_ebr_dumpapp;

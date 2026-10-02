@@ -208,7 +208,13 @@ With `ebr.hooks = off`, the event triggers underneath stay in force as the safet
 - `ebr.create_editioning_view` runs the native statement, then checks that the view is a plain projection: columns of exactly one table of the same schema, with renames allowed, and no expression, filter, join, grouping, set operation, `DISTINCT` or check option. It must be auto-updatable column by column.
 - Only one editioning view per table per edition.
 - Read-only mode is per edition, implemented as an `INSTEAD OF` guard.
-- Row triggers on views are impossible in PostgreSQL (D-014, L-05).
+- Statement triggers on the view are native PostgreSQL and fire only for DML through it.
+- **Row triggers on the view (R-21, D-028).** PostgreSQL refuses row-level BEFORE / AFTER triggers on views, so the ProcessUtility hook catches `CREATE [OR REPLACE] TRIGGER ... ON <editioning view> FOR EACH ROW` and creates the trigger on the base table. That table trigger runs the C wrapper `ebr._ev_trigger` with the user's function and arguments, and is an ordinary, editioned trigger version marked with the view's name.
+  - It fires only for DML through the view: the ExecutorStart / ExecutorEnd hooks keep a stack of the view each running DML statement writes through. A view counts when its permission info carries INSERT, UPDATE or DELETE; a view read in FROM does not.
+  - The wrapper converts the row to the view's columns, using the mapping from the view's `_RETURN` rule. It calls the user's function with the view as `TG_TABLE_NAME` and the logical trigger name as `TG_NAME`, and writes the changes back over the table row. Columns outside the view are kept, and NULL skips the row.
+  - `DROP TRIGGER name ON view` drops the version of the current edition.
+  - As in Oracle (E08), a root-edition trigger keeps firing for DML through a child's redefined editioning view.
+  - Not supported: `WHEN` conditions, constraint triggers, transition tables.
 
 ## 9. Oracle rules and coverage
 
@@ -236,7 +242,7 @@ Verified on Oracle Database 23ai Free. "Full": same behaviour. "Emulated": same 
 | R-18 | Evaluation editions for materialized views and virtual columns | Gap |
 | R-19 | DML fires the regular triggers visible in the session's edition | Full |
 | R-20 | Editioning view: projection of one table, same schema, one per table per edition | Full |
-| R-21 | Triggers on editioning views fire only for DML through the view | Emulated: statement triggers only (L-05) |
+| R-21 | Triggers on editioning views fire only for DML through the view | Full (row triggers through a base-table wrapper, D-028) |
 | R-22 | READ ONLY editioning views per edition (ORA-42399) | Full |
 | R-23 | Crossedition triggers only on tables (ORA-42306) | Full |
 | R-24 | Crossedition triggers are not inherited | Full |
@@ -306,7 +312,7 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | D-010 | Trigger versions as physical triggers with a dispatch `WHEN` condition |
 | D-011 | Oracle-only keywords expressed by wrapping the native statement |
 | D-013 | Closest SQLSTATE, Oracle code in the error detail |
-| D-014 | No row triggers on editioning views in 0.1 (PostgreSQL refuses them on views) |
+| D-014 | (Superseded by D-028) |
 | D-015 | Physical trigger names encode the crossedition firing order |
 | D-016 | Dependents that no longer compile become INVALID markers |
 | D-017 | USE checked per edition; default edition needs no grant; root not special |
@@ -319,6 +325,7 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | D-025 | Qualified-name resolution swaps only root-version references in base schemas, with a shape check |
 | D-026 | Trigger context held in the library (fmgr hook, C apply), not in session settings |
 | D-027 | The C library is required; no pure-SQL mode; managed services out of scope |
+| D-028 | Row triggers on editioning views: on the base table behind a C wrapper, firing only for DML through the view |
 
 ## 12. Limitations
 
@@ -328,7 +335,7 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | L-02 | A function with its own `SET search_path` ignores the session edition | Remove the clause; `ebr.lint()` reports it |
 | L-03 | Oracle-only statements are procedures | See section 3 |
 | L-04 | A dropped type reports "is only a shell"; markers fail when used, not when parsed | None needed |
-| L-05 | No row triggers on editioning views | Table triggers, which are editioned |
+| L-05 | Row triggers on editioning views cannot have `WHEN` conditions, be constraint triggers or use transition tables | Test the condition inside the trigger function |
 | L-06 | No FOLLOWS / PRECEDES | Name triggers in the order they must fire |
 | L-07 | With `ebr.hooks = off`, ALTER / COMMENT on an inherited object are refused, and GRANT changes the parent's version | Keep the hooks on, or `CALL ebr.actualize(...)` first |
 | L-08 | Routines can be overloaded: a new signature adds an overload | `ebr.drop_object` the old signature in the new edition |

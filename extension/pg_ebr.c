@@ -21,7 +21,11 @@
  *      on an inherited editioned object first give the current edition its own copy (R-12); a
  *      schema-qualified GRANT / REVOKE on another edition's version is refused.
  *
- * 3. post_parse_analyze hook (same switch): references to editioned functions, procedures and
+ * 3. Row triggers on editioning views (R-21): created on the base table running the wrapper
+ *    ebr._ev_trigger, which fires only for DML through the editioning view (tracked by the
+ *    ExecutorStart / ExecutorEnd hooks) and converts rows to the view's columns and back.
+ *
+ * 4. post_parse_analyze hook (same switch): references to editioned functions, procedures and
  *    views that resolved to the root version in a base schema (schema-qualified names) are
  *    swapped for the version the session's edition sees (R-10). A version with a different shape
  *    (columns, result type) is refused.
@@ -36,6 +40,7 @@
 #include "catalog/namespace.h"
 #include "catalog/objectaddress.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_trigger.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "commands/extension.h"
@@ -51,6 +56,11 @@
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "access/table.h"
+#include "funcapi.h"
+#include "utils/acl.h"
+#include "rewrite/prs2lock.h"
+#include "access/heapam.h"
+#include "executor/executor.h"
 #include "access/xact.h"
 #include "access/htup_details.h"
 #include "parser/parse_func.h"
@@ -75,6 +85,9 @@ typedef struct Version
 	char		kind;			/* 'r' regular, 'f' forward, 'v' reverse */
 	bool		nonexistent;
 	int			group;			/* (table, logical name) group */
+	char	   *ev_name;		/* editioning view of a row trigger declared on it, or NULL */
+	char	   *name;			/* logical trigger name */
+	Oid			trigger_oid;	/* physical trigger */
 } Version;
 
 static MemoryContext cache_cxt = NULL;
@@ -107,6 +120,12 @@ static int	xt_ed[MAX_XT_DEPTH];
 
 /* apply mode: the version being applied by ebr._apply_forward(), or -1 */
 static int32 apply_version = -1;
+
+/* editioning views: view oid -> (table oid, name) */
+static int	n_evs = 0;
+static Oid *ev_view_oid = NULL;
+static Oid *ev_table_oid = NULL;
+static char **ev_view_name = NULL;
 
 static char *sess_path = NULL;
 static Oid	sess_user = InvalidOid;
@@ -169,6 +188,7 @@ load_cache(void)
 	sess_ed = -1;
 	memo = NULL;
 	n_xfuncs = 0;
+	n_evs = 0;
 
 	/* an invalidation arriving while we load clears this again, forcing a reload */
 	loaded = true;
@@ -192,7 +212,7 @@ load_cache(void)
 	for (int i = 0; i < n_editions; i++)
 		ed_parent[i] = parent_names[i] ? ed_index(parent_names[i]) : -1;
 
-	ret = SPI_execute("SELECT version_id, table_oid::oid, trigger_name::text, edition_name, kind, nonexistent "
+	ret = SPI_execute("SELECT version_id, table_oid::oid, trigger_name::text, edition_name, kind, nonexistent, ev_view_name::text, trigger_oid "
 					  "FROM ebr.trigger_version ORDER BY table_oid::oid, trigger_name", true, 0);
 	if (ret != SPI_OK_SELECT)
 		elog(ERROR, "pg_ebr: cannot read ebr.trigger_version");
@@ -220,6 +240,11 @@ load_cache(void)
 			v->edition = ed_index(ed);
 			v->kind = strcmp(kind, "regular") == 0 ? 'r' : (strcmp(kind, "forward") == 0 ? 'f' : 'v');
 			v->nonexistent = DatumGetBool(SPI_getbinval(tup, desc, 6, &isnull));
+			v->ev_name = spi_text(tup, desc, 7);
+			v->name = name;
+			v->trigger_oid = DatumGetObjectId(SPI_getbinval(tup, desc, 8, &isnull));
+			if (isnull)
+				v->trigger_oid = InvalidOid;
 			if (i == 0 || v->table != prev_table || strcmp(name, prev_name) != 0)
 			{
 				group_start[n_groups] = i;
@@ -233,6 +258,22 @@ load_cache(void)
 				max_id = v->id;
 		}
 	}
+	ret = SPI_execute("SELECT view_oid::oid, table_oid::oid, view_name::text FROM ebr.editioning_view", true, 0);
+	if (ret != SPI_OK_SELECT)
+		elog(ERROR, "pg_ebr: cannot read ebr.editioning_view");
+	n_evs = (int) SPI_processed;
+	ev_view_oid = MemoryContextAllocZero(cache_cxt, sizeof(Oid) * Max(n_evs, 1));
+	ev_table_oid = MemoryContextAllocZero(cache_cxt, sizeof(Oid) * Max(n_evs, 1));
+	ev_view_name = MemoryContextAllocZero(cache_cxt, sizeof(char *) * Max(n_evs, 1));
+	for (int i = 0; i < n_evs; i++)
+	{
+		bool		isnull;
+
+		ev_view_oid[i] = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull));
+		ev_table_oid[i] = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2, &isnull));
+		ev_view_name[i] = spi_text(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 3);
+	}
+
 	ret = SPI_execute("SELECT DISTINCT ON (tg.tgfoid) tg.tgfoid, tv.kind, tv.edition_name "
 					  "FROM ebr.trigger_version tv JOIN pg_trigger tg ON tg.oid = tv.trigger_oid "
 					  "WHERE tv.kind <> 'regular' AND NOT tv.nonexistent ORDER BY tg.tgfoid, tv.version_id", true, 0);
@@ -283,6 +324,8 @@ refresh_session(void)
 	sess_user = user;
 	memset(memo, -1, sizeof(int8) * (max_id + 1 > 0 ? max_id + 1 : 1));
 }
+
+static Oid	dml_via_view(Oid table);
 
 PG_FUNCTION_INFO_V1(ebr_trigger_fires);
 
@@ -345,7 +388,16 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 		}
 		memo[id] = (best_id == id) ? 1 : 0;
 	}
-	PG_RETURN_BOOL(memo[id] == 1);
+	if (memo[id] != 1)
+		PG_RETURN_BOOL(false);
+	/* R-21: a row trigger declared on an editioning view fires only for DML through it */
+	if (v->ev_name != NULL)
+	{
+		Oid			via = dml_via_view(v->table);
+
+		PG_RETURN_BOOL(OidIsValid(via) && strcmp(get_rel_name(via), v->ev_name) == 0);
+	}
+	PG_RETURN_BOOL(true);
 }
 
 
@@ -561,6 +613,314 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 }
 
 /* -------------------------------------------------------------------------------------------
+ * Row triggers on editioning views (R-21)
+ *
+ * The ExecutorStart / ExecutorEnd hooks keep a stack with, for each running DML statement, the
+ * editioning view it writes through (InvalidOid when it writes the table directly). A statement
+ * writes through a view when the plan keeps the view's range table entry with INSERT, UPDATE or
+ * DELETE permission (the rewriter keeps it for auto-updatable views; a view merely read in FROM
+ * only needs SELECT). The stack is truncated when a subtransaction aborts and cleared when the
+ * transaction ends.
+ * -----------------------------------------------------------------------------------------*/
+
+static ExecutorStart_hook_type prev_ExecutorStart = NULL;
+static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
+
+#define MAX_EV_DEPTH 128
+typedef struct EvEntry
+{
+	QueryDesc  *qd;
+	Oid			table;
+	Oid			view;
+} EvEntry;
+static EvEntry ev_stack[MAX_EV_DEPTH];
+static int	ev_depth = 0;
+static int	ev_depth_at_level[MAX_EV_DEPTH];	/* by subtransaction nesting level */
+
+static int
+ev_index(Oid view)
+{
+	for (int i = 0; i < n_evs; i++)
+		if (ev_view_oid[i] == view)
+			return i;
+	return -1;
+}
+
+static Oid
+dml_via_view(Oid table)
+{
+	for (int i = ev_depth - 1; i >= 0; i--)
+	{
+		if (ev_stack[i].qd != NULL)
+			return ev_stack[i].table == table ? ev_stack[i].view : InvalidOid;
+	}
+	return InvalidOid;
+}
+
+static void
+ebr_ExecutorStart(QueryDesc *qd, int eflags)
+{
+	EvEntry		e = {qd, InvalidOid, InvalidOid};
+	PlannedStmt *ps = qd->plannedstmt;
+
+	if (ps->commandType == CMD_INSERT || ps->commandType == CMD_UPDATE ||
+		ps->commandType == CMD_DELETE || ps->commandType == CMD_MERGE)
+	{
+		ListCell   *lc;
+
+		foreach(lc, ps->rtable)
+		{
+			RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+
+			if (rte->rtekind == RTE_RELATION && rte->relkind == RELKIND_VIEW && rte->perminfoindex != 0)
+			{
+				RTEPermissionInfo *pi = list_nth_node(RTEPermissionInfo, ps->permInfos, rte->perminfoindex - 1);
+
+				if ((pi->requiredPerms & (ACL_INSERT | ACL_UPDATE | ACL_DELETE)) != 0 &&
+					OidIsValid(get_extension_oid("pg_ebr", true)) && !creating_extension)
+				{
+					int			i;
+
+					if (!loaded)
+						load_cache();
+					i = ev_index(rte->relid);
+					if (i >= 0)
+					{
+						e.view = rte->relid;
+						e.table = ev_table_oid[i];
+						break;
+					}
+				}
+			}
+		}
+	}
+	if (ev_depth < MAX_EV_DEPTH)
+		ev_stack[ev_depth++] = e;
+	if (prev_ExecutorStart)
+		prev_ExecutorStart(qd, eflags);
+	else
+		standard_ExecutorStart(qd, eflags);
+}
+
+static void
+ebr_ExecutorEnd(QueryDesc *qd)
+{
+	if (ev_depth > 0 && ev_stack[ev_depth - 1].qd == qd)
+		ev_depth--;
+	if (prev_ExecutorEnd)
+		prev_ExecutorEnd(qd);
+	else
+		standard_ExecutorEnd(qd);
+}
+
+static void
+ev_xact_callback(XactEvent event, void *arg)
+{
+	if (event == XACT_EVENT_ABORT || event == XACT_EVENT_COMMIT || event == XACT_EVENT_PARALLEL_ABORT ||
+		event == XACT_EVENT_PARALLEL_COMMIT || event == XACT_EVENT_PREPARE)
+		ev_depth = 0;
+}
+
+static void
+ev_subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTransactionId parentSubid, void *arg)
+{
+	int			level = GetCurrentTransactionNestLevel();
+
+	if (level <= 0 || level >= MAX_EV_DEPTH)
+		return;
+	if (event == SUBXACT_EVENT_START_SUB)
+		ev_depth_at_level[level] = ev_depth;
+	else if (event == SUBXACT_EVENT_ABORT_SUB && ev_depth > ev_depth_at_level[level])
+		ev_depth = ev_depth_at_level[level];
+}
+
+/* View column i (1-based) -> base table attnum, from the view's _RETURN rule. */
+static int *
+ev_map(Relation vrel)
+{
+	int			natts = RelationGetDescr(vrel)->natts;
+	int		   *map = palloc0(sizeof(int) * (natts + 1));
+	RuleLock   *rules = vrel->rd_rules;
+
+	for (int r = 0; rules != NULL && r < rules->numLocks; r++)
+	{
+		RewriteRule *rule = rules->rules[r];
+		Query	   *q;
+		ListCell   *lc;
+		int			i = 0;
+
+		if (rule->event != CMD_SELECT || list_length(rule->actions) != 1)
+			continue;
+		q = linitial_node(Query, rule->actions);
+		foreach(lc, q->targetList)
+		{
+			TargetEntry *te = (TargetEntry *) lfirst(lc);
+
+			if (te->resjunk)
+				continue;
+			i++;
+			if (i <= natts && IsA(te->expr, Var))
+				map[i] = ((Var *) te->expr)->varattno;
+		}
+	}
+	return map;
+}
+
+PG_FUNCTION_INFO_V1(ebr_ev_column_map);
+
+Datum
+ebr_ev_column_map(PG_FUNCTION_ARGS)
+{
+	Relation	vrel = relation_open(PG_GETARG_OID(0), AccessShareLock);
+	int			natts = RelationGetDescr(vrel)->natts;
+	int		   *map = ev_map(vrel);
+	Datum	   *elems = palloc(sizeof(Datum) * Max(natts, 1));
+
+	for (int i = 1; i <= natts; i++)
+		elems[i - 1] = Int32GetDatum(map[i]);
+	relation_close(vrel, AccessShareLock);
+	PG_RETURN_ARRAYTYPE_P(construct_array_builtin(elems, natts, INT4OID));
+}
+
+/* Table-shaped tuple -> view-shaped tuple. */
+static HeapTuple
+to_view_tuple(HeapTuple t, TupleDesc tdesc, TupleDesc vdesc, int *map)
+{
+	Datum	   *tv = palloc(sizeof(Datum) * tdesc->natts);
+	bool	   *tn = palloc(sizeof(bool) * tdesc->natts);
+	Datum	   *vv = palloc(sizeof(Datum) * vdesc->natts);
+	bool	   *vn = palloc(sizeof(bool) * vdesc->natts);
+
+	heap_deform_tuple(t, tdesc, tv, tn);
+	for (int i = 0; i < vdesc->natts; i++)
+	{
+		int			a = map[i + 1];
+
+		vv[i] = a > 0 ? tv[a - 1] : (Datum) 0;
+		vn[i] = a > 0 ? tn[a - 1] : true;
+	}
+	return heap_form_tuple(vdesc, vv, vn);
+}
+
+/* Changes made to a view-shaped tuple, written back over a table-shaped one. */
+static HeapTuple
+to_table_tuple(HeapTuple base, HeapTuple vt, TupleDesc tdesc, TupleDesc vdesc, int *map)
+{
+	Datum	   *tv = palloc(sizeof(Datum) * tdesc->natts);
+	bool	   *tn = palloc(sizeof(bool) * tdesc->natts);
+	Datum	   *vv = palloc(sizeof(Datum) * vdesc->natts);
+	bool	   *vn = palloc(sizeof(bool) * vdesc->natts);
+
+	heap_deform_tuple(base, tdesc, tv, tn);
+	heap_deform_tuple(vt, vdesc, vv, vn);
+	for (int i = 0; i < vdesc->natts; i++)
+	{
+		int			a = map[i + 1];
+
+		if (a > 0)
+		{
+			tv[a - 1] = vv[i];
+			tn[a - 1] = vn[i];
+		}
+	}
+	return heap_form_tuple(tdesc, tv, tn);
+}
+
+/*
+ * ebr._ev_trigger(): wrapper on the base table for a row trigger declared on an editioning view.
+ * tgargs[0] is the user's trigger function (regprocedure text), the rest are the user's
+ * arguments. The user's function sees the view as TG_TABLE_NAME, the view's columns in NEW / OLD
+ * and the logical trigger name in TG_NAME.
+ */
+PG_FUNCTION_INFO_V1(ebr_ev_trigger);
+
+Datum
+ebr_ev_trigger(PG_FUNCTION_ARGS)
+{
+	TriggerData *td = (TriggerData *) fcinfo->context;
+	Trigger    *tg;
+	Oid			table;
+	Oid			view;
+	Relation	vrel;
+	TupleDesc	tdesc;
+	TupleDesc	vdesc;
+	int		   *map;
+	TriggerData vtd;
+	Trigger		vtg;
+	Oid			fn;
+	FmgrInfo	flinfo;
+	Datum		result;
+	HeapTuple	rt;
+
+	if (!CALLED_AS_TRIGGER(fcinfo) || !TRIGGER_FIRED_FOR_ROW(td->tg_event))
+		elog(ERROR, "ebr._ev_trigger: not called as a row trigger");
+	tg = td->tg_trigger;
+	table = RelationGetRelid(td->tg_relation);
+	view = dml_via_view(table);
+	if (!OidIsValid(view) || tg->tgnargs < 1)
+		elog(ERROR, "ebr._ev_trigger: not fired through an editioning view");
+
+	vrel = relation_open(view, AccessShareLock);
+	tdesc = RelationGetDescr(td->tg_relation);
+	vdesc = RelationGetDescr(vrel);
+	map = ev_map(vrel);
+
+	vtd = *td;
+	vtd.tg_relation = vrel;
+	vtd.tg_trigtuple = td->tg_trigtuple ? to_view_tuple(td->tg_trigtuple, tdesc, vdesc, map) : NULL;
+	vtd.tg_newtuple = td->tg_newtuple ? to_view_tuple(td->tg_newtuple, tdesc, vdesc, map) : NULL;
+	vtd.tg_trigslot = NULL;
+	vtd.tg_newslot = NULL;
+	vtd.tg_updatedcols = NULL;
+
+	vtg = *tg;
+	/* the logical trigger name, from the registry (physical names carry the edition) */
+	if (!loaded)
+		load_cache();
+	vtg.tgname = tg->tgname;
+	for (int i = 0; i < n_versions; i++)
+		if (versions[i].trigger_oid == tg->tgoid)
+		{
+			vtg.tgname = versions[i].name;
+			break;
+		}
+	vtg.tgnargs = tg->tgnargs - 1;
+	vtg.tgargs = tg->tgargs + 1;
+	fn = DatumGetObjectId(DirectFunctionCall1(regprocedurein, CStringGetDatum(tg->tgargs[0])));
+	vtg.tgfoid = fn;
+	vtd.tg_trigger = &vtg;
+
+	fmgr_info(fn, &flinfo);
+	{
+		LOCAL_FCINFO(ufc, 0);
+
+		InitFunctionCallInfoData(*ufc, &flinfo, 0, InvalidOid, (Node *) &vtd, NULL);
+		result = FunctionCallInvoke(ufc);
+	}
+	rt = (HeapTuple) DatumGetPointer(result);
+
+	if (TRIGGER_FIRED_AFTER(td->tg_event))
+	{
+		relation_close(vrel, AccessShareLock);
+		return PointerGetDatum(NULL);
+	}
+	if (rt == NULL)
+	{
+		relation_close(vrel, AccessShareLock);
+		return PointerGetDatum(NULL);	/* skip the row */
+	}
+	if (TRIGGER_FIRED_BY_DELETE(td->tg_event))
+	{
+		relation_close(vrel, AccessShareLock);
+		return PointerGetDatum(td->tg_trigtuple);
+	}
+	rt = to_table_tuple(TRIGGER_FIRED_BY_UPDATE(td->tg_event) ? td->tg_newtuple : td->tg_trigtuple,
+						rt, tdesc, vdesc, map);
+	relation_close(vrel, AccessShareLock);
+	return PointerGetDatum(rt);
+}
+
+/* -------------------------------------------------------------------------------------------
  * ProcessUtility hook
  * -----------------------------------------------------------------------------------------*/
 
@@ -637,6 +997,21 @@ registered_trigger(Oid relid, const char *name)
 	return r != NULL && strcmp(r, "t") == 0;
 }
 
+/* For DROP TRIGGER name ON <editioning view>: the base table carries the trigger versions. */
+static Oid
+ev_base_or_self(Oid relid)
+{
+	Oid			types[1] = {OIDOID};
+	Datum		values[1];
+	char	   *base;
+
+	if (!OidIsValid(relid) || get_rel_relkind(relid) != RELKIND_VIEW)
+		return relid;
+	values[0] = ObjectIdGetDatum(relid);
+	base = spi_value("SELECT ebr._ev_base_table($1)", 1, types, values);
+	return base != NULL ? (Oid) strtoul(base, NULL, 10) : relid;
+}
+
 /* DROP TRIGGER name ON table [, ...] with logical names. Returns true when handled here. */
 static bool
 handle_drop_trigger(DropStmt *stmt)
@@ -649,7 +1024,7 @@ handle_drop_trigger(DropStmt *stmt)
 		List	   *names = (List *) lfirst(lc);
 		char	   *trig = strVal(llast(names));
 		RangeVar   *rv = makeRangeVarFromNameList(list_copy_head(names, list_length(names) - 1));
-		Oid			relid = RangeVarGetRelid(rv, NoLock, true);
+		Oid			relid = ev_base_or_self(RangeVarGetRelid(rv, NoLock, true));
 
 		if (OidIsValid(relid) && !OidIsValid(get_trigger_oid(relid, trig, true)) && registered_trigger(relid, trig))
 			any_logical = true;
@@ -662,7 +1037,7 @@ handle_drop_trigger(DropStmt *stmt)
 		List	   *names = (List *) lfirst(lc);
 		char	   *trig = strVal(llast(names));
 		RangeVar   *rv = makeRangeVarFromNameList(list_copy_head(names, list_length(names) - 1));
-		Oid			relid = RangeVarGetRelid(rv, NoLock, stmt->missing_ok);
+		Oid			relid = ev_base_or_self(RangeVarGetRelid(rv, NoLock, stmt->missing_ok));
 		Oid			types[2] = {OIDOID, NAMEOID};
 		Datum		values[2];
 		char	   *visible;
@@ -729,6 +1104,63 @@ route_alter_table(AlterTableStmt *stmt)
 				cmd->name = phys;
 		}
 	}
+}
+
+/* CREATE TRIGGER ... ON <editioning view> FOR EACH ROW (BEFORE / AFTER): R-21. */
+static bool
+handle_create_ev_trigger(CreateTrigStmt *stmt)
+{
+	Oid			relid = RangeVarGetRelid(stmt->relation, NoLock, true);
+	Oid			types[1] = {OIDOID};
+	Datum		values[1];
+	char	   *is_ev;
+	Oid			fn;
+	ArrayBuildState *cols = NULL;
+	ArrayBuildState *args = NULL;
+	ListCell   *lc;
+	Oid			atypes[8] = {OIDOID, NAMEOID, BOOLOID, INT4OID, TEXTARRAYOID, OIDOID, TEXTARRAYOID, BOOLOID};
+	Datum		avalues[8];
+	char		anulls[8] = {' ', ' ', ' ', ' ', 'n', ' ', 'n', ' '};
+
+	if (!OidIsValid(relid) || get_rel_relkind(relid) != RELKIND_VIEW || !stmt->row ||
+		(stmt->timing & TRIGGER_TYPE_INSTEAD) != 0)
+		return false;
+	values[0] = ObjectIdGetDatum(relid);
+	is_ev = spi_value("SELECT ebr._ev_base_table($1) IS NOT NULL", 1, types, values);
+	if (is_ev == NULL || strcmp(is_ev, "t") != 0)
+		return false;
+	if (stmt->whenClause != NULL || stmt->isconstraint || stmt->transitionRels != NIL)
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("WHEN conditions, constraint triggers and transition tables are not supported on row triggers of editioning views"),
+						errhint("Test the condition inside the trigger function.")));
+	fn = LookupFuncName(stmt->funcname, 0, NULL, false);
+	foreach(lc, stmt->columns)
+		cols = accumArrayResult(cols, CStringGetTextDatum(strVal(lfirst(lc))), false, TEXTOID, CurrentMemoryContext);
+	foreach(lc, stmt->args)
+		args = accumArrayResult(args, CStringGetTextDatum(strVal(lfirst(lc))), false, TEXTOID, CurrentMemoryContext);
+	avalues[0] = ObjectIdGetDatum(relid);
+	avalues[1] = CStringGetDatum(stmt->trigname);
+	avalues[2] = BoolGetDatum((stmt->timing & TRIGGER_TYPE_BEFORE) != 0);
+	avalues[3] = Int32GetDatum(stmt->events);
+	if (cols != NULL)
+	{
+		avalues[4] = makeArrayResult(cols, CurrentMemoryContext);
+		anulls[4] = ' ';
+	}
+	avalues[5] = ObjectIdGetDatum(fn);
+	if (args != NULL)
+	{
+		avalues[6] = makeArrayResult(args, CurrentMemoryContext);
+		anulls[6] = ' ';
+	}
+	avalues[7] = BoolGetDatum(stmt->replace);
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "pg_ebr: SPI_connect failed");
+	if (SPI_execute_with_args("SELECT ebr._create_ev_trigger($1, $2, $3, $4, $5, $6, $7, $8)",
+							  8, atypes, avalues, anulls, false, 1) < 0)
+		elog(ERROR, "pg_ebr: creating the editioning view trigger failed");
+	SPI_finish();
+	return true;
 }
 
 static bool
@@ -864,6 +1296,14 @@ ebr_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTre
 				}
 			case T_GrantStmt:
 				route_grant((GrantStmt *) parsetree);
+				break;
+			case T_CreateTrigStmt:
+				if (handle_create_ev_trigger((CreateTrigStmt *) parsetree))
+				{
+					if (qc)
+						SetQueryCompletion(qc, CMDTAG_CREATE_TRIGGER, 0);
+					return;
+				}
 				break;
 			default:
 				break;
@@ -1140,6 +1580,12 @@ _PG_init(void)
 	needs_fmgr_hook = ebr_needs_fmgr_hook;
 	prev_fmgr_hook = fmgr_hook;
 	fmgr_hook = ebr_fmgr_hook;
+	prev_ExecutorStart = ExecutorStart_hook;
+	ExecutorStart_hook = ebr_ExecutorStart;
+	prev_ExecutorEnd = ExecutorEnd_hook;
+	ExecutorEnd_hook = ebr_ExecutorEnd;
+	RegisterXactCallback(ev_xact_callback, NULL);
+	RegisterSubXactCallback(ev_subxact_callback, NULL);
 	prev_post_parse_analyze = post_parse_analyze_hook;
 	post_parse_analyze_hook = ebr_post_parse_analyze;
 	CacheRegisterSyscacheCallback(PROCOID, resolve_inval_syscache, (Datum) 0);
