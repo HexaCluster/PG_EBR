@@ -473,9 +473,9 @@ create_marker(const char *marker_id)
 							lit(psprintf("%s %s(%s) does not exist", S(kind), S(name), S(args))),
 							lit(psprintf("It was dropped in edition %s. Oracle equivalent: ORA-00904", S(ed))));
 		if (kind != NULL && strcmp(kind, "procedure") == 0)
-			ebr_qexec(psprintf("CREATE PROCEDURE %s.%s(%s) LANGUAGE plpgsql AS %s", qi(layer), qi(name), S(args), lit(body)), 0);
+			ebr_exec(psprintf("CREATE PROCEDURE %s.%s(%s) LANGUAGE plpgsql AS %s", qi(layer), qi(name), S(args), lit(body)), 0);
 		else
-			ebr_qexec(psprintf("CREATE FUNCTION %s.%s(%s) RETURNS %s LANGUAGE plpgsql AS %s",
+			ebr_exec(psprintf("CREATE FUNCTION %s.%s(%s) RETURNS %s LANGUAGE plpgsql AS %s",
 							   qi(layer), qi(name), S(args), S(result), lit(body)), 0);
 		oid = find_in_layer(layer, "proc", name, args);
 		target = psprintf("%s %s.%s(%s)", upper_ascii(kind), qi(layer), qi(name), S(args));
@@ -483,21 +483,21 @@ create_marker(const char *marker_id)
 	else if (cls != NULL && strcmp(cls, "rel") == 0)
 	{
 		if (invalid)
-			ebr_qexec(psprintf("CREATE VIEW %s.%s AS SELECT %s FROM ebr._invalid_relation(%s, %s, %s) AS n(invalid)",
+			ebr_exec(psprintf("CREATE VIEW %s.%s AS SELECT %s FROM ebr._invalid_relation(%s, %s, %s) AS n(invalid)",
 							   qi(layer), qi(name), result ? result : "n.invalid", lit(name), lit(ed), lit(message)), 0);
 		else
-			ebr_qexec(psprintf("CREATE VIEW %s.%s AS SELECT %s FROM ebr._nonexistent_relation(%s, %s) AS n(nonexistent)",
+			ebr_exec(psprintf("CREATE VIEW %s.%s AS SELECT %s FROM ebr._nonexistent_relation(%s, %s) AS n(nonexistent)",
 							   qi(layer), qi(name), result ? result : "n.nonexistent", lit(name), lit(ed)), 0);
 		oid = find_in_layer(layer, "rel", name, "");
 		target = psprintf("VIEW %s.%s", qi(layer), qi(name));
 	}
 	else
 	{
-		ebr_qexec(psprintf("CREATE TYPE %s.%s", qi(layer), qi(name)), 0);
+		ebr_exec(psprintf("CREATE TYPE %s.%s", qi(layer), qi(name)), 0);
 		oid = find_in_layer(layer, "type", name, "");
 		target = psprintf("TYPE %s.%s", qi(layer), qi(name));
 	}
-	ebr_qexec(psprintf("COMMENT ON %s IS %s", target,
+	ebr_exec(psprintf("COMMENT ON %s IS %s", target,
 					   lit(psprintf("pg_ebr: %s in edition %s", invalid ? "invalid" : "non-existent", S(ed)))), 0);
 	ebr_qexec("UPDATE ebr.nonexistent SET objid = $1::oid WHERE marker_id = $2::integer", 2, oidstr(oid), marker_id);
 	ebr_restore_internal(saved);
@@ -746,17 +746,17 @@ copy_acl(Oid classid, Oid from, Oid to)
 
 	if (from_acl == NULL)
 		return;
-	ebr_qexec(psprintf("REVOKE ALL ON %s FROM PUBLIC", S(target)), 0);
+	ebr_exec(psprintf("REVOKE ALL ON %s FROM PUBLIC", S(target)), 0);
 	foreach(lc, ebr_qlist("SELECT DISTINCT format('REVOKE ALL ON %s FROM %I', $1, x.grantee::regrole::text)"
 						  " FROM aclexplode($2::aclitem[]) x WHERE x.grantee <> $3::oid AND x.grantee <> 0",
 						  3, target, acl_of(classid, to), to_owner))
-		ebr_qexec((char *) lfirst(lc), 0);
+		ebr_exec((char *) lfirst(lc), 0);
 	foreach(lc, ebr_qlist("SELECT format('GRANT %s ON %s TO %s%s', x.privilege_type, $1,"
 						  "  CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(x.grantee::regrole::text) END,"
 						  "  CASE WHEN x.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END)"
 						  " FROM aclexplode($2::aclitem[]) x WHERE x.grantee <> $3::oid",
 						  3, target, from_acl, from_owner))
-		ebr_qexec((char *) lfirst(lc), 0);
+		ebr_exec((char *) lfirst(lc), 0);
 }
 
 /* -------------------------------------------------------------------------------------------
@@ -810,7 +810,7 @@ exec_in_edition(const char *sql, const char *edition, const char *home)
 	char	   *prev_int = ebr_save_internal();
 
 	ebr_set_internal(true);
-	ebr_qexec(sql, 0);
+	ebr_exec(sql, 0);
 	ebr_restore_internal(prev_int);
 	ebr_pop_path(prev_path);
 }
@@ -1187,12 +1187,12 @@ object_command(const char *kind, const char *name, bool drop)
 			ereport(NOTICE, (errmsg_internal("%s %s is already actual in edition %s", kind, name, cur)));
 			return;
 		}
-		ebr_qexec(definition_sql(classid, objid, target, edition, false), 0);
+		ebr_exec(definition_sql(classid, objid, target, edition, false), 0);
 		return;
 	}
 	if (nsp != NULL && target != NULL && strcmp(nsp, target) == 0)
 		/* actual here: a native drop does it (and leaves a marker if an ancestor has it) */
-		ebr_qexec(ebr_qtext("SELECT 'DROP ' || upper($1) || ' ' || CASE $2::oid"
+		ebr_exec(ebr_qtext("SELECT 'DROP ' || upper($1) || ' ' || CASE $2::oid"
 							" WHEN 'pg_proc'::regclass THEN $3::oid::regprocedure::text"
 							" WHEN 'pg_class'::regclass THEN $3::oid::regclass::text"
 							" ELSE $3::oid::regtype::text END", 3, kind, oidstr(classid), oidstr(objid)), 0);
@@ -1354,4 +1354,73 @@ ebr_rebind_dependents_sql(PG_FUNCTION_ARGS)
 {
 	rebind_dependents(OID_ARG(0), OID_ARG(1), OID_ARG(2));
 	PG_RETURN_VOID();
+}
+
+/* -------------------------------------------------------------------------------------------
+ * Exported for the other C modules (ebr_common.h)
+ * -----------------------------------------------------------------------------------------*/
+
+Oid
+ebr_find_in_layer(const char *layer, const char *cls, const char *name, const char *args)
+{
+	return find_in_layer(layer, cls, name, args);
+}
+
+bool
+ebr_is_marker(Oid classid, Oid objid)
+{
+	return is_marker(classid, objid);
+}
+
+bool
+ebr_visible_version(const char *schema, const char *cls, const char *name, const char *args, List *editions,
+					Oid *objid, char **edition)
+{
+	return visible_version(schema, cls, name, args, editions, objid, edition);
+}
+
+void
+ebr_identity(Oid classid, Oid objid, const char **cls, char **name, char **args)
+{
+	Identity	id = identity(classid, objid);
+
+	*cls = id.cls;
+	*name = id.name;
+	*args = id.args;
+}
+
+void
+ebr_create_marker(const char *marker_id)
+{
+	create_marker(marker_id);
+}
+
+void
+ebr_add_marker(const char *schema, const char *edition, Oid classid, Oid objid, const char *status, const char *message)
+{
+	add_marker(schema, edition, classid, objid, status, message);
+}
+
+char *
+ebr_definition_sql(Oid classid, Oid objid, const char *target, const char *render_edition, bool replace)
+{
+	return definition_sql(classid, objid, target, render_edition, replace);
+}
+
+void
+ebr_on_new_version(Oid classid, Oid objid)
+{
+	on_new_version(classid, objid);
+}
+
+bool
+ebr_editionable_has(const char *schema, const char *type)
+{
+	return editionable_has(schema, type);
+}
+
+const char *
+ebr_kind_type(const char *kind)
+{
+	return kind_type(kind);
 }

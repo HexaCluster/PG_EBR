@@ -8,43 +8,29 @@
 #include "fmgr.h"
 #include "nodes/pg_list.h"
 
-/* Raise with the closest SQLSTATE and the Oracle code in the detail (D-013). */
+/* PostgreSQL 18 marks functions that do not return with a prefix; older versions do not have it. */
 #ifndef pg_noreturn
 #define pg_noreturn
-/* Layers, local settings, subtransactions. */
-extern bool ebr_layer_info(const char *nsp, char **schema, char **edition);
-extern char *ebr_layer_of(const char *schema, const char *edition);
-extern void ebr_set_local(const char *name, const char *value);
-extern char *ebr_push_path(const char *edition, const char *home);
-extern void ebr_pop_path(const char *prev);
-extern bool ebr_try(void (*fn) (void *), void *arg, char **message);
-
-/* Objects (ebr_objects.c). */
-extern const char *ebr_obj_kind(Oid classid, Oid objid);
-extern char *ebr_obj_namespace(Oid classid, Oid objid);
-extern bool ebr_is_editioned(Oid classid, Oid objid);
-extern char *ebr_first_violation(const char *schema);
-
-/* Plan invalidation (pg_ebr.c). */
-extern Datum ebr_invalidate_plans(PG_FUNCTION_ARGS);
-extern Datum ebr_flush_plan_invalidations(PG_FUNCTION_ARGS);
-
 #endif
+
+/* Raise with the closest SQLSTATE and the Oracle code in the detail (D-013). */
 pg_noreturn extern void ebr_raise(const char *sqlstate, const char *oracle, const char *hint, const char *fmt,...)
 			pg_attribute_printf(4, 5);
 
 /*
  * SPI helpers. Every argument is passed as text (NULL for SQL NULL) and cast in the statement
  * ($1::name, $2::text[] built with ebr_array_arg). Each call connects and finishes SPI itself.
+ * The query must be a string literal: its plan is prepared once per call site and kept.
  */
 extern char *ebr_qtext(const char *sql, int nargs,...);	/* first column of the first row */
 extern bool ebr_qbool(const char *sql, int nargs,...);	/* first column of the first row = true */
 extern List *ebr_qlist(const char *sql, int nargs,...);	/* first column of every row */
 extern void ebr_qexec(const char *sql, int nargs,...);	/* run a statement */
+extern void ebr_exec(const char *sql, int nargs,...);	/* run a statement built at run time (not cached) */
 extern char **ebr_qrow(const char *sql, int nargs,...);	/* every column of the first row, or NULL */
 extern List *ebr_qrows(const char *sql, int nargs,...);	/* every row (char **) */
 
-/* A text array argument: elements joined with the unit separator, split with ebr_split($n). */
+/* A text array argument: elements joined with the unit separator, split with EBR_SPLIT($n). */
 extern char *ebr_array_arg(List *items);
 #define EBR_SPLIT(n) "string_to_array(" n ", chr(31))"
 
@@ -82,6 +68,26 @@ extern const char *ebr_obj_kind(Oid classid, Oid objid);
 extern char *ebr_obj_namespace(Oid classid, Oid objid);
 extern bool ebr_is_editioned(Oid classid, Oid objid);
 extern char *ebr_first_violation(const char *schema);
+extern Oid	ebr_find_in_layer(const char *layer, const char *cls, const char *name, const char *args);
+extern bool ebr_is_marker(Oid classid, Oid objid);
+extern bool ebr_visible_version(const char *schema, const char *cls, const char *name, const char *args,
+								List *editions, Oid *objid, char **edition);
+extern void ebr_identity(Oid classid, Oid objid, const char **cls, char **name, char **args);
+extern void ebr_create_marker(const char *marker_id);
+extern void ebr_add_marker(const char *schema, const char *edition, Oid classid, Oid objid,
+						   const char *status, const char *message);
+extern char *ebr_definition_sql(Oid classid, Oid objid, const char *target, const char *render_edition, bool replace);
+extern void ebr_on_new_version(Oid classid, Oid objid);
+extern bool ebr_editionable_has(const char *schema, const char *type);
+extern const char *ebr_kind_type(const char *kind);
+extern Datum ebr_check_noneditioned(PG_FUNCTION_ARGS);
+extern Datum ebr_check_noneditioned_proc(PG_FUNCTION_ARGS);
+
+/* Triggers and editioning views (ebr_triggers.c). */
+extern Datum ebr_on_trigger_ddl(PG_FUNCTION_ARGS);
+extern Datum ebr_on_trigger_drop(PG_FUNCTION_ARGS);
+extern Datum ebr_on_view_ddl(PG_FUNCTION_ARGS);
+extern Datum ebr_repin_crossedition(PG_FUNCTION_ARGS);
 
 /* Plan invalidation (pg_ebr.c). */
 extern Datum ebr_invalidate_plans(PG_FUNCTION_ARGS);

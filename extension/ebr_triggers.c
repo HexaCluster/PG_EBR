@@ -255,7 +255,7 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 			ebr_raise("42710", "ORA-04081", "Use CREATE OR REPLACE TRIGGER to redefine it in this edition.",
 					  "trigger \"%s\" for relation \"%s\" already exists in edition %s", logical, relname, S(edition));
 		internal_on();
-		ebr_qexec(psprintf("DROP TRIGGER %s ON %s", qi(existing[1]), table), 0);
+		ebr_exec(psprintf("DROP TRIGGER %s ON %s", qi(existing[1]), table), 0);
 		ebr_restore_internal(prev);
 	}
 	physical = physical_trigger_name(logical, edition, kind);
@@ -266,10 +266,10 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 				   " RETURNING version_id", 7, tgrelid, nspname, relname, logical, edition, kind, physical);
 	def = versioned_triggerdef(trigger, physical, id);
 	internal_on();
-	ebr_qexec(psprintf("DROP TRIGGER %s ON %s", qi(tgname), table), 0);
-	ebr_qexec(def, 0);
+	ebr_exec(psprintf("DROP TRIGGER %s ON %s", qi(tgname), table), 0);
+	ebr_exec(def, 0);
 	if (!streq(tgenabled, "O"))
-		ebr_qexec(psprintf("ALTER TABLE %s %s TRIGGER %s", table,
+		ebr_exec(psprintf("ALTER TABLE %s %s TRIGGER %s", table,
 						   streq(tgenabled, "D") ? "DISABLE" : streq(tgenabled, "R") ? "ENABLE REPLICA" : "ENABLE ALWAYS",
 						   qi(physical)), 0);
 	ebr_restore_internal(prev);
@@ -356,9 +356,9 @@ rebind_trigger(const char *version, const char *edition, const char *render_edit
 	ebr_pop_path(prev_path);
 	internal_on();
 	if (in_place)
-		ebr_qexec(psprintf("DROP TRIGGER %s ON %s", qi(v[2]), regclass_text((Oid) strtoul(v[6], NULL, 10))), 0);
+		ebr_exec(psprintf("DROP TRIGGER %s ON %s", qi(v[2]), regclass_text((Oid) strtoul(v[6], NULL, 10))), 0);
 	prev_path = ebr_push_path(edition, v[4]);
-	ebr_qexec(def, 0);
+	ebr_exec(def, 0);
 	ebr_pop_path(prev_path);
 	ebr_restore_internal(prev);
 	ebr_qexec("UPDATE ebr.trigger_version SET trigger_oid = (SELECT oid FROM pg_trigger WHERE tgrelid = $1::oid AND tgname = $2::name)"
@@ -429,7 +429,7 @@ ebr_pin_crossedition_function(PG_FUNCTION_ARGS)
 				   "   AND tv.schema_name = $4::name AND NOT tv.nonexistent)", 4, oidstr(function), kind, edition, schema))
 		ebr_raise("42501", NULL, NULL, "no crossedition trigger version uses this function with this edition and kind");
 	internal_on();
-	ebr_qexec(psprintf("ALTER FUNCTION %s SET search_path TO %s",
+	ebr_exec(psprintf("ALTER FUNCTION %s SET search_path TO %s",
 					   DatumGetCString(DirectFunctionCall1(regprocedureout, ObjectIdGetDatum(function))),
 					   ebr_build_path(edition, schema, ebr_path_tail())), 0);
 	ebr_restore_internal(prev);
@@ -561,7 +561,7 @@ ebr_drop_trigger(PG_FUNCTION_ARGS)
 	if (streq(v[1], cur))
 	{
 		internal_on();
-		ebr_qexec(psprintf("DROP TRIGGER %s ON %s", qi(v[2]), regclass_text(table)), 0);
+		ebr_exec(psprintf("DROP TRIGGER %s ON %s", qi(v[2]), regclass_text(table)), 0);
 		ebr_restore_internal(prev);
 		forget_version(v[0]);
 	}
@@ -599,7 +599,7 @@ ebr_set_trigger_enabled(PG_FUNCTION_ARGS)
 							 3, oidstr(table), trigger, cur);
 	}
 	internal_on();
-	ebr_qexec(psprintf("ALTER TABLE %s %s TRIGGER %s", regclass_text(table), enabled ? "ENABLE" : "DISABLE", qi(physical)), 0);
+	ebr_exec(psprintf("ALTER TABLE %s %s TRIGGER %s", regclass_text(table), enabled ? "ENABLE" : "DISABLE", qi(physical)), 0);
 	ebr_restore_internal(prev);
 	PG_RETURN_VOID();
 }
@@ -644,7 +644,7 @@ ebr_before_drop_edition(PG_FUNCTION_ARGS)
 	{
 		char	  **v = (char **) lfirst(lc);
 
-		ebr_qexec(psprintf("DROP TRIGGER %s ON %s", qi(v[0]), v[1]), 0);
+		ebr_exec(psprintf("DROP TRIGGER %s ON %s", qi(v[0]), v[1]), 0);
 	}
 	ebr_restore_internal(prev);
 	ebr_qexec("DELETE FROM ebr.trigger_version WHERE edition_name = $1", 1, edition);
@@ -720,9 +720,9 @@ set_read_only_trigger(Oid view, bool on)
 
 	internal_on();
 	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = $1::oid AND tgname = 'ebr_read_only')", 1, oidstr(view)))
-		ebr_qexec(psprintf("DROP TRIGGER ebr_read_only ON %s", name), 0);
+		ebr_exec(psprintf("DROP TRIGGER ebr_read_only ON %s", name), 0);
 	if (on)
-		ebr_qexec(psprintf("CREATE TRIGGER ebr_read_only INSTEAD OF INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION ebr._read_only_view()", name), 0);
+		ebr_exec(psprintf("CREATE TRIGGER ebr_read_only INSTEAD OF INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION ebr._read_only_view()", name), 0);
 	ebr_restore_internal(prev);
 }
 
@@ -769,7 +769,7 @@ ebr_create_editioning_view(PG_FUNCTION_ARGS)
 		ebr_raise("22023", NULL, NULL, "create_editioning_view expects a CREATE [OR REPLACE] VIEW statement");
 	ebr_set_local("ebr.editioning_view", "on");
 	ebr_set_local("ebr._ev_done", "");
-	ebr_qexec(ddl, 0);
+	ebr_exec(ddl, 0);
 	ebr_set_local("ebr.editioning_view", "");
 	done = GetConfigOption("ebr._ev_done", true, false);
 	if (done != NULL && done[0] == '\0')
@@ -871,7 +871,7 @@ ebr_create_crossedition_trigger(PG_FUNCTION_ARGS)
 		ebr_raise("22023", NULL, NULL, "create_crossedition_trigger expects a CREATE [OR REPLACE] TRIGGER statement");
 	ebr_set_local("ebr.crossedition_kind", dir);
 	ebr_set_local("ebr._last_version", "");
-	ebr_qexec(ddl, 0);
+	ebr_exec(ddl, 0);
 	ebr_set_local("ebr.crossedition_kind", "");
 	id = GetConfigOption("ebr._last_version", true, false);
 	if (id == NULL || id[0] == '\0')
@@ -881,7 +881,7 @@ ebr_create_crossedition_trigger(PG_FUNCTION_ARGS)
 		char	  **v = ebr_qrow("SELECT table_oid::text, physical_name FROM ebr.trigger_version WHERE version_id = $1::integer", 1, id);
 
 		internal_on();
-		ebr_qexec(psprintf("ALTER TABLE %s DISABLE TRIGGER %s", v[0], qi(v[1])), 0);
+		ebr_exec(psprintf("ALTER TABLE %s DISABLE TRIGGER %s", v[0], qi(v[1])), 0);
 		ebr_restore_internal(prev);
 	}
 	PG_RETURN_VOID();
@@ -1012,7 +1012,7 @@ ebr_create_ev_trigger(PG_FUNCTION_ARGS)
 			if (!nulls[i])
 				appendStringInfo(&call, ", %s", quote_literal_cstr(text_to_cstring(DatumGetTextPP(elems[i]))));
 	}
-	ebr_qexec(psprintf("CREATE %sTRIGGER %s %s %s ON %s FOR EACH ROW EXECUTE FUNCTION ebr._ev_trigger(%s)",
+	ebr_exec(psprintf("CREATE %sTRIGGER %s %s %s ON %s FOR EACH ROW EXECUTE FUNCTION ebr._ev_trigger(%s)",
 					   replace ? "OR REPLACE " : "", qi(name), before ? "BEFORE" : "AFTER", ev.data, tbl[1], call.data), 0);
 	ebr_qexec("UPDATE ebr.trigger_version SET ev_view_name = (SELECT relname FROM pg_class WHERE oid = $1::oid)"
 			  " WHERE version_id = current_setting('ebr._last_version')::integer", 1, oidstr(view));

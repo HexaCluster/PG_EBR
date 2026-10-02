@@ -17,6 +17,7 @@
 #include "utils/builtins.h"
 #include "utils/formatting.h"
 #include "utils/guc.h"
+#include "utils/hsearch.h"
 #include "utils/memutils.h"
 
 #include "mb/pg_wchar.h"
@@ -53,6 +54,65 @@ ebr_raise(const char *sqlstate, const char *oracle, const char *hint, const char
  * SPI helpers
  * -----------------------------------------------------------------------------------------*/
 
+/*
+ * Prepared plans for the fixed queries, one per call site. Queries are string literals, so the
+ * literal's address identifies the call site; the text is compared too, so a reused address
+ * can never run the wrong plan. Dynamic statements (DDL built at run time) go through ebr_exec
+ * and are never cached. Saved plans are re-planned by PostgreSQL when the objects they use or
+ * search_path change, as PL/pgSQL's are.
+ */
+typedef struct PlanEntry
+{
+	const char *key;			/* hash key: address of the query text */
+	char	   *text;
+	int			nargs;
+	SPIPlanPtr	plan;
+} PlanEntry;
+
+static HTAB *plan_cache = NULL;
+
+static SPIPlanPtr
+cached_plan(const char *sql, int nargs)
+{
+	PlanEntry  *e;
+	bool		found;
+
+	if (plan_cache == NULL)
+	{
+		HASHCTL		ctl;
+
+		ctl.keysize = sizeof(const char *);
+		ctl.entrysize = sizeof(PlanEntry);
+		ctl.hcxt = TopMemoryContext;
+		plan_cache = hash_create("pg_ebr query plans", 256, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	e = (PlanEntry *) hash_search(plan_cache, &sql, HASH_ENTER, &found);
+	if (found && e->plan != NULL && e->nargs == nargs && strcmp(e->text, sql) == 0)
+		return e->plan;
+	if (found && e->plan != NULL)
+	{
+		SPI_freeplan(e->plan);
+		pfree(e->text);
+	}
+	e->plan = NULL;
+	e->text = MemoryContextStrdup(TopMemoryContext, sql);
+	e->nargs = nargs;
+	{
+		Oid		   *types = nargs > 0 ? palloc(sizeof(Oid) * nargs) : NULL;
+		SPIPlanPtr	plan;
+
+		for (int i = 0; i < nargs; i++)
+			types[i] = TEXTOID;
+		plan = SPI_prepare(sql, nargs, types);
+		if (plan == NULL)
+			elog(ERROR, "pg_ebr: SPI_prepare failed (%d): %s", SPI_result, sql);
+		if (SPI_keepplan(plan) != 0)
+			elog(ERROR, "pg_ebr: SPI_keepplan failed: %s", sql);
+		e->plan = plan;
+	}
+	return e->plan;
+}
+
 typedef enum
 {
 	Q_TEXT,
@@ -79,7 +139,7 @@ copy_row(HeapTuple tup, TupleDesc desc, MemoryContext caller)
 }
 
 static void *
-qrun(QMode mode, const char *sql, int nargs, va_list ap)
+qrun(QMode mode, const char *sql, bool cache, int nargs, va_list ap)
 {
 	MemoryContext caller = CurrentMemoryContext;
 	Oid		   *types = nargs > 0 ? palloc(sizeof(Oid) * nargs) : NULL;
@@ -102,8 +162,11 @@ qrun(QMode mode, const char *sql, int nargs, va_list ap)
 	}
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "pg_ebr: SPI_connect failed");
-	rc = SPI_execute_with_args(sql, nargs, types, values, nulls, false,
-							   (mode == Q_TEXT || mode == Q_BOOL || mode == Q_ROW) ? 1 : 0);
+	if (cache)
+		rc = SPI_execute_plan(cached_plan(sql, nargs), values, nulls, false,
+							  (mode == Q_TEXT || mode == Q_BOOL || mode == Q_ROW) ? 1 : 0);
+	else
+		rc = SPI_execute_with_args(sql, nargs, types, values, nulls, false, 0);
 	if (rc < 0)
 		elog(ERROR, "pg_ebr: SPI failed (%d): %s", rc, sql);
 	if (mode != Q_EXEC && SPI_tuptable != NULL)
@@ -164,7 +227,7 @@ ebr_qtext(const char *sql, int nargs,...)
 	char	   *r;
 
 	va_start(ap, nargs);
-	r = qrun(Q_TEXT, sql, nargs, ap);
+	r = qrun(Q_TEXT, sql, true, nargs, ap);
 	va_end(ap);
 	return r;
 }
@@ -176,7 +239,7 @@ ebr_qbool(const char *sql, int nargs,...)
 	char	   *r;
 
 	va_start(ap, nargs);
-	r = qrun(Q_BOOL, sql, nargs, ap);
+	r = qrun(Q_BOOL, sql, true, nargs, ap);
 	va_end(ap);
 	return r != NULL && strcmp(r, "t") == 0;
 }
@@ -188,7 +251,7 @@ ebr_qlist(const char *sql, int nargs,...)
 	List	   *r;
 
 	va_start(ap, nargs);
-	r = qrun(Q_LIST, sql, nargs, ap);
+	r = qrun(Q_LIST, sql, true, nargs, ap);
 	va_end(ap);
 	return r;
 }
@@ -199,7 +262,18 @@ ebr_qexec(const char *sql, int nargs,...)
 	va_list		ap;
 
 	va_start(ap, nargs);
-	(void) qrun(Q_EXEC, sql, nargs, ap);
+	(void) qrun(Q_EXEC, sql, true, nargs, ap);
+	va_end(ap);
+}
+
+/* A statement built at run time (DDL): planned once, never cached. */
+void
+ebr_exec(const char *sql, int nargs,...)
+{
+	va_list		ap;
+
+	va_start(ap, nargs);
+	(void) qrun(Q_EXEC, sql, false, nargs, ap);
 	va_end(ap);
 }
 
@@ -210,7 +284,7 @@ ebr_qrow(const char *sql, int nargs,...)
 	char	  **r;
 
 	va_start(ap, nargs);
-	r = qrun(Q_ROW, sql, nargs, ap);
+	r = qrun(Q_ROW, sql, true, nargs, ap);
 	va_end(ap);
 	return r;
 }
@@ -222,7 +296,7 @@ ebr_qrows(const char *sql, int nargs,...)
 	List	   *r;
 
 	va_start(ap, nargs);
-	r = qrun(Q_ROWS, sql, nargs, ap);
+	r = qrun(Q_ROWS, sql, true, nargs, ap);
 	va_end(ap);
 	return r;
 }

@@ -24,27 +24,7 @@ SELECT pg_catalog.pg_extension_config_dump('ebr.editioning_view', '');
 
 -- Recompute everything that is stored as an OID or derived from the registry.
 CREATE PROCEDURE ebr.after_restore()
-LANGUAGE plpgsql AS $$
-DECLARE m record;
-BEGIN
-    IF EXISTS (SELECT 1 FROM ebr.setting WHERE name = 'root_retired_at') THEN
-        UPDATE ebr.edition SET usable = false, retired_at = (SELECT value::timestamptz FROM ebr.setting WHERE name = 'root_retired_at')
-        WHERE edition_name = 'ora$base';
-    END IF;
-    UPDATE ebr.trigger_version tv SET trigger_oid = tg.oid
-    FROM pg_trigger tg WHERE tg.tgrelid = tv.table_oid AND tg.tgname = tv.physical_name;
-    UPDATE ebr.trigger_version SET trigger_oid = NULL WHERE nonexistent;
-    FOR m IN SELECT * FROM ebr.nonexistent LOOP
-        UPDATE ebr.nonexistent SET objid = ebr._find_in_layer(m.layer_schema, m.object_class, m.object_name, m.argtypes)
-        WHERE marker_id = m.marker_id;
-    END LOOP;
-    PERFORM ebr._apply_use_grants();
-    PERFORM ebr._refresh_defaults();
-    RAISE NOTICE 'pg_ebr: registry re-linked: % editions, % schemas, % trigger versions, % markers, % editioning views',
-        (SELECT count(*) FROM ebr.edition), (SELECT count(*) FROM ebr.enabled_schema),
-        (SELECT count(*) FROM ebr.trigger_version), (SELECT count(*) FROM ebr.nonexistent),
-        (SELECT count(*) FROM ebr.editioning_view);
-END $$;
+LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_after_restore';
 REVOKE EXECUTE ON PROCEDURE ebr.after_restore() FROM PUBLIC;
 
 -- ---------------------------------------------------------------------------------------------
@@ -56,14 +36,7 @@ REVOKE EXECUTE ON PROCEDURE ebr.after_restore() FROM PUBLIC;
 CREATE TABLE ebr.registry_gen (unused integer);
 
 CREATE FUNCTION ebr._registry_changed() RETURNS trigger
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-DECLARE v_prev text := current_setting('ebr.internal', true);
-BEGIN
-    PERFORM set_config('ebr.internal', 'on', true);
-    ALTER TABLE ebr.registry_gen SET (fillfactor = 100);
-    PERFORM set_config('ebr.internal', coalesce(v_prev, 'off'), true);
-    RETURN NULL;
-END $$;
+LANGUAGE c SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'ebr_registry_changed';
 
 CREATE TRIGGER registry_changed AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON ebr.edition
     FOR EACH STATEMENT EXECUTE FUNCTION ebr._registry_changed();

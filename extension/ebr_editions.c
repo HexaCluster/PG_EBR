@@ -323,10 +323,10 @@ apply_use_grants(void)
 						 "  AND (a.grantee = 0 OR a.grantee <> n.nspowner) ORDER BY 1", 1, layer);
 		foreach(g, want)
 			if (!ebr_list_has(have, (char *) lfirst(g)))
-				ebr_qexec(psprintf("GRANT USAGE ON SCHEMA %s TO %s", quote_identifier(layer), role_sql((char *) lfirst(g))), 0);
+				ebr_exec(psprintf("GRANT USAGE ON SCHEMA %s TO %s", quote_identifier(layer), role_sql((char *) lfirst(g))), 0);
 		foreach(g, have)
 			if (!ebr_list_has(want, (char *) lfirst(g)))
-				ebr_qexec(psprintf("REVOKE USAGE ON SCHEMA %s FROM %s", quote_identifier(layer), role_sql((char *) lfirst(g))), 0);
+				ebr_exec(psprintf("REVOKE USAGE ON SCHEMA %s FROM %s", quote_identifier(layer), role_sql((char *) lfirst(g))), 0);
 	}
 }
 
@@ -352,12 +352,12 @@ create_layer(const char *schema, const char *edition)
 		ebr_raise("42P06", NULL, NULL, "schema \"%s\" already exists and is not a pg_ebr layer", layer);
 	owner = ebr_qtext("SELECT nspowner::regrole::name FROM pg_namespace WHERE nspname = $1::name", 1, schema);
 	ebr_set_internal(true);
-	ebr_qexec(psprintf("CREATE SCHEMA %s AUTHORIZATION %s", quote_identifier(layer), quote_identifier(owner)), 0);
+	ebr_exec(psprintf("CREATE SCHEMA %s AUTHORIZATION %s", quote_identifier(layer), quote_identifier(owner)), 0);
 	foreach(lc, ebr_qlist("SELECT DISTINCT CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(x.grantee::regrole::text) END "
 						  "FROM pg_namespace n, aclexplode(n.nspacl) x "
 						  "WHERE n.nspname = $1::name AND x.privilege_type = 'CREATE' AND x.grantee <> n.nspowner", 1, schema))
-		ebr_qexec(psprintf("GRANT CREATE ON SCHEMA %s TO %s", quote_identifier(layer), (char *) lfirst(lc)), 0);
-	ebr_qexec(psprintf("COMMENT ON SCHEMA %s IS %s", quote_identifier(layer),
+		ebr_exec(psprintf("GRANT CREATE ON SCHEMA %s TO %s", quote_identifier(layer), (char *) lfirst(lc)), 0);
+	ebr_exec(psprintf("COMMENT ON SCHEMA %s IS %s", quote_identifier(layer),
 					   quote_literal_cstr(psprintf("pg_ebr layer of schema %s for edition %s", schema, edition))), 0);
 	ebr_set_internal(false);
 	ebr_qexec("INSERT INTO ebr.layer VALUES ($1, $2::name, $3::name)", 3, edition, schema, layer);
@@ -379,7 +379,7 @@ refresh_defaults(void)
 	ListCell   *lc;
 
 	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.enabled_schema)", 0))
-		ebr_qexec(psprintf("ALTER DATABASE %s SET search_path TO %s", quote_identifier(get_database_name(MyDatabaseId)),
+		ebr_exec(psprintf("ALTER DATABASE %s SET search_path TO %s", quote_identifier(get_database_name(MyDatabaseId)),
 						   ebr_build_path(ebr_default_edition(), NULL, tail)), 0);
 	foreach(lc, ebr_qlist("SELECT role_name FROM ebr.role_default ORDER BY 1", 0))
 	{
@@ -389,7 +389,7 @@ refresh_defaults(void)
 		if (!ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1::name)", 1, role))
 			continue;
 		ed = ebr_qtext("SELECT edition_name FROM ebr.role_default WHERE role_name = $1::name", 1, role);
-		ebr_qexec(psprintf("ALTER ROLE %s IN DATABASE %s SET search_path TO %s", quote_identifier(role),
+		ebr_exec(psprintf("ALTER ROLE %s IN DATABASE %s SET search_path TO %s", quote_identifier(role),
 						   quote_identifier(get_database_name(MyDatabaseId)), ebr_build_path(ed, NULL, tail)), 0);
 	}
 }
@@ -652,7 +652,7 @@ ebr_drop_edition_impl(PG_FUNCTION_ARGS)
 	ebr_qexec("SELECT ebr._before_drop_edition($1)", 1, ed);
 	ebr_set_internal(true);
 	foreach(lc, ebr_qlist("SELECT layer_schema FROM ebr.layer WHERE edition_name = $1 AND layer_schema <> schema_name", 1, ed))
-		ebr_qexec(psprintf("DROP SCHEMA %s CASCADE", quote_identifier((char *) lfirst(lc))), 0);
+		ebr_exec(psprintf("DROP SCHEMA %s CASCADE", quote_identifier((char *) lfirst(lc))), 0);
 	ebr_set_internal(false);
 	ebr_qexec("DELETE FROM ebr.edition WHERE edition_name = $1", 1, ed);
 	apply_use_grants();
@@ -664,7 +664,7 @@ PG_FUNCTION_INFO_V1(ebr_grant_admin);
 Datum
 ebr_grant_admin(PG_FUNCTION_ARGS)
 {
-	ebr_qexec(psprintf("GRANT EXECUTE ON PROCEDURE ebr.create_edition(text, text), ebr.drop_edition(text, boolean), "
+	ebr_exec(psprintf("GRANT EXECUTE ON PROCEDURE ebr.create_edition(text, text), ebr.drop_edition(text, boolean), "
 					   "ebr._drop_edition(text, boolean), ebr.enable_editions(name, text[], boolean), "
 					   "ebr.set_default_edition(text, name), ebr.grant_use(text, name), ebr.revoke_use(text, name) TO %s",
 					   quote_identifier(NAME_ARG_OR_NULL(0))), 0);

@@ -160,9 +160,3 @@ LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_flush_plan_invalidations';
 -- view registration, then re-binding of dependents (60_dependents.sql).
 CREATE FUNCTION ebr._on_new_version(p_classid oid, p_objid oid) RETURNS void
 LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_on_new_version_sql';
-
--- Trigger hooks, implemented in 70_triggers.sql.
-CREATE FUNCTION ebr._on_trigger_ddl(p_tag text, p_trigger oid) RETURNS void
-LANGUAGE sql AS $$ SELECT $$;
-CREATE FUNCTION ebr._on_trigger_drop(p_trigger oid) RETURNS void
-LANGUAGE sql AS $$ SELECT $$;

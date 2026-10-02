@@ -66,7 +66,7 @@ LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_repin_crossedition';
 CREATE FUNCTION ebr._table_has_editioned_triggers(p_table oid) RETURNS boolean
 LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_table_has_editioned_triggers_sql';
 
-CREATE OR REPLACE FUNCTION ebr._on_trigger_ddl(p_tag text, p_trigger oid) RETURNS void
+CREATE FUNCTION ebr._on_trigger_ddl(p_tag text, p_trigger oid) RETURNS void
 LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_on_trigger_ddl';
 
 -- Is there a regular version of (table, trigger) visible from the parent of p_edition?
@@ -78,7 +78,7 @@ LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_ancestor_trigger_visible_sql';
 CREATE FUNCTION ebr._forget_version(p_version integer) RETURNS void
 LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_forget_version_sql';
 
-CREATE OR REPLACE FUNCTION ebr._on_trigger_drop(p_trigger oid) RETURNS void
+CREATE FUNCTION ebr._on_trigger_drop(p_trigger oid) RETURNS void
 LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_on_trigger_drop';
 
 -- DROP TRIGGER name ON table, per edition (E06 6.4).
@@ -96,10 +96,10 @@ CREATE FUNCTION ebr._rebind_trigger(p_version integer, p_edition text, p_render_
 LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_rebind_trigger_sql';
 
 -- Existing triggers of a newly enabled schema become root versions.
-CREATE OR REPLACE FUNCTION ebr._after_enable(p_schema name) RETURNS void
+CREATE FUNCTION ebr._after_enable(p_schema name) RETURNS void
 LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_after_enable';
 
-CREATE OR REPLACE FUNCTION ebr._before_drop_edition(p_edition text) RETURNS void
+CREATE FUNCTION ebr._before_drop_edition(p_edition text) RETURNS void
 LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_before_drop_edition';
 
 -- DBA_TRIGGERS across editions, with the crossedition attribute.
