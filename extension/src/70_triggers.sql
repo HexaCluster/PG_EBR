@@ -1,4 +1,5 @@
--- Editioned triggers (M7) and crossedition triggers (M8), D-010, D-015.
+-- Editioned triggers (M7) and crossedition triggers (M8), D-010, D-015. Implemented in C
+-- (ebr_triggers.c); the registry table and the dictionary view stay SQL.
 -- A trigger lives on a table, which is not editioned, so each edition's version of logical
 -- trigger T is a physical trigger on the table with the condition WHEN (ebr.trigger_fires(id)).
 -- Physical names order the firing the way Oracle does (R-26), because PostgreSQL fires triggers
@@ -25,25 +26,11 @@ CREATE INDEX trigger_version_lookup ON ebr.trigger_version (table_oid, trigger_n
 GRANT SELECT ON ebr.trigger_version TO PUBLIC;
 
 CREATE FUNCTION ebr._physical_trigger_name(p_name name, p_edition text, p_kind text) RETURNS name
-LANGUAGE plpgsql STABLE AS $$
-DECLARE
-    v_id integer := (SELECT edition_id FROM ebr.edition WHERE edition_name = p_edition);
-    v text;
-BEGIN
-    v := CASE p_kind
-        WHEN 'regular' THEN p_name || '$' || p_edition
-        WHEN 'forward' THEN '~xf' || lpad(v_id::text, 4, '0') || '_' || p_name || '$' || p_edition
-        ELSE '~xr' || lpad((9999 - v_id)::text, 4, '0') || '_' || p_name || '$' || p_edition END;
-    IF octet_length(v) > 63 THEN
-        PERFORM ebr._raise('42622', format('trigger version name "%s" would exceed 63 bytes', v), NULL,
-            'Use a shorter trigger or edition name.');
-    END IF;
-    RETURN v;
-END $$;
+LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_physical_trigger_name_sql';
 
 -- The session's edition chain, nearest first.
 CREATE FUNCTION ebr._session_chain() RETURNS text[]
-LANGUAGE sql STABLE AS $$ SELECT ebr._chain(ebr.current_edition()) $$;
+LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_session_chain_sql';
 
 -- Does trigger version p_version fire for the current statement? (R-19, R-25, R-28, R-29)
 -- Implemented in C (pg_ebr.c) from a per-backend cache of the registry; the crossedition context
@@ -54,48 +41,7 @@ LANGUAGE c STABLE STRICT AS 'MODULE_PATHNAME', 'ebr_trigger_fires';
 -- Turn the definition of physical trigger p_trigger into the definition of version p_version:
 -- new physical name, dispatch condition added in front of any user WHEN condition.
 CREATE FUNCTION ebr._versioned_triggerdef(p_trigger oid, p_physical name, p_version integer) RETURNS text
-LANGUAGE plpgsql STABLE AS $$
-DECLARE
-    v_def text := pg_get_triggerdef(p_trigger);
-    v_name name := (SELECT tgname FROM pg_trigger WHERE oid = p_trigger);
-    v_head text;
-    v_rest text;
-    v_each integer;
-    v_exec integer;
-    v_when integer;
-    v_tail text;
-BEGIN
-    v_head := CASE WHEN v_def LIKE 'CREATE CONSTRAINT TRIGGER %' THEN 'CREATE CONSTRAINT TRIGGER ' ELSE 'CREATE TRIGGER ' END;
-    IF left(v_def, length(v_head || quote_ident(v_name) || ' ')) <> v_head || quote_ident(v_name) || ' ' THEN
-        PERFORM ebr._raise('XX000', format('unexpected trigger definition: %s', v_def));
-    END IF;
-    v_rest := substr(v_def, length(v_head || quote_ident(v_name) || ' ') + 1);
-    v_each := position(' FOR EACH ' IN v_rest);
-    v_tail := substr(v_rest, v_each);
-    v_exec := position(' EXECUTE FUNCTION ' IN v_tail);
-    v_when := position(' WHEN (' IN v_tail);
-    -- drop any dispatch condition carried over from the version this one is copied from
-    -- (pg_get_triggerdef prints the combined condition with an extra pair of parentheses, so the
-    -- dispatch call is removed by itself rather than by matching the whole clause)
-    IF v_when > 0 AND v_when < v_exec AND strpos(substr(v_tail, v_when, v_exec - v_when), 'ebr.trigger_fires(') > 0 THEN
-        IF substr(v_tail, v_when) ~ '^ WHEN \(ebr\.trigger_fires\(\d+\)\) EXECUTE FUNCTION ' THEN
-            v_tail := substr(v_tail, 1, v_when - 1) || regexp_replace(substr(v_tail, v_when), '^ WHEN \(ebr\.trigger_fires\(\d+\)\)', '');
-        ELSE
-            v_tail := regexp_replace(v_tail, 'ebr\.trigger_fires\(\d+\) AND ', '');
-        END IF;
-        v_exec := position(' EXECUTE FUNCTION ' IN v_tail);
-        v_when := position(' WHEN (' IN v_tail);
-    END IF;
-    IF v_when > 0 AND v_when < v_exec THEN
-        v_tail := substr(v_tail, 1, v_when - 1)
-                  || format(' WHEN (ebr.trigger_fires(%s) AND (', p_version)
-                  || substr(v_tail, v_when + 7, v_exec - v_when - 8) || '))'
-                  || substr(v_tail, v_exec);
-    ELSE
-        v_tail := substr(v_tail, 1, v_exec - 1) || format(' WHEN (ebr.trigger_fires(%s))', p_version) || substr(v_tail, v_exec);
-    END IF;
-    RETURN v_head || quote_ident(p_physical) || ' ' || substr(v_rest, 1, v_each - 1) || v_tail;
-END $$;
+LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_versioned_triggerdef_sql';
 
 -- Crossedition trigger bodies run in the trigger's edition (R-27): their function is pinned with
 -- SET search_path. Runs with the extension owner's rights, so it also works when the function
@@ -103,291 +49,58 @@ END $$;
 -- that a registered crossedition trigger version (written by the table's owner, see
 -- 96_security.sql) already records for it. The R-28 context itself comes from the fmgr hook.
 CREATE FUNCTION ebr._pin_crossedition_function(p_function oid, p_edition text, p_kind text, p_schema name) RETURNS void
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-DECLARE v_prev text := current_setting('ebr.internal', true);
-BEGIN
-    IF NOT EXISTS (SELECT 1 FROM ebr.trigger_version tv JOIN pg_trigger tg ON tg.oid = tv.trigger_oid
-                   WHERE tg.tgfoid = p_function AND tv.kind = p_kind AND tv.edition_name = p_edition
-                     AND tv.schema_name = p_schema AND NOT tv.nonexistent) THEN
-        PERFORM ebr._raise('42501', 'no crossedition trigger version uses this function with this edition and kind');
-    END IF;
-    PERFORM ebr._internal(true);
-    EXECUTE format('ALTER FUNCTION %s SET search_path TO %s', p_function::regprocedure,
-                   ebr._build_path(p_edition, p_schema, ebr._path_tail()));
-    PERFORM set_config('ebr.internal', coalesce(v_prev, 'off'), true);
-END $$;
+LANGUAGE c SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'ebr_pin_crossedition_function';
 
 -- Make physical trigger p_trigger (just created by the user, or pre-existing) the p_kind
 -- version of its logical trigger in p_edition.
 CREATE FUNCTION ebr._version_trigger(p_trigger oid, p_edition text, p_kind text, p_replace boolean,
                                      p_logical name DEFAULT NULL) RETURNS integer
-LANGUAGE plpgsql AS $$
-DECLARE
-    t record;
-    v_logical name;
-    v_existing ebr.trigger_version;
-    v_physical name;
-    v_id integer;
-    v_def text;
-    v_prev text := current_setting('ebr.internal', true);
-BEGIN
-    SELECT tg.*, c.relname, c.relkind, n.nspname INTO t
-    FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE tg.oid = p_trigger;
-    v_logical := coalesce(p_logical, t.tgname);
-    IF p_kind <> 'regular' AND t.relkind NOT IN ('r', 'p') THEN
-        PERFORM ebr._raise('42809', 'crossedition triggers can only be defined on tables', 'ORA-42306');
-    END IF;
-    SELECT * INTO v_existing FROM ebr.trigger_version
-    WHERE table_oid = t.tgrelid AND trigger_name = v_logical AND edition_name = p_edition;
-    IF FOUND AND NOT v_existing.nonexistent THEN
-        IF NOT p_replace THEN
-            PERFORM ebr._raise('42710', format('trigger "%s" for relation "%s" already exists in edition %s',
-                                               v_logical, t.relname, p_edition), 'ORA-04081',
-                               'Use CREATE OR REPLACE TRIGGER to redefine it in this edition.');
-        END IF;
-        PERFORM ebr._internal(true);
-        EXECUTE format('DROP TRIGGER %I ON %s', v_existing.physical_name, t.tgrelid::regclass);
-        PERFORM set_config('ebr.internal', coalesce(v_prev, 'off'), true);
-    END IF;
-    v_physical := ebr._physical_trigger_name(v_logical, p_edition, p_kind);
-    INSERT INTO ebr.trigger_version (table_oid, schema_name, table_name, trigger_name, edition_name, kind, physical_name)
-    VALUES (t.tgrelid, t.nspname, t.relname, v_logical, p_edition, p_kind, v_physical)
-    ON CONFLICT (table_oid, trigger_name, edition_name)
-    DO UPDATE SET kind = excluded.kind, physical_name = excluded.physical_name, nonexistent = false
-    RETURNING version_id INTO v_id;
-    v_def := ebr._versioned_triggerdef(p_trigger, v_physical, v_id);
-    PERFORM ebr._internal(true);
-    EXECUTE format('DROP TRIGGER %I ON %s', t.tgname, t.tgrelid::regclass);
-    EXECUTE v_def;
-    IF t.tgenabled <> 'O' THEN
-        EXECUTE format('ALTER TABLE %s %s TRIGGER %I', t.tgrelid::regclass,
-                       CASE t.tgenabled WHEN 'D' THEN 'DISABLE' WHEN 'R' THEN 'ENABLE REPLICA' ELSE 'ENABLE ALWAYS' END, v_physical);
-    END IF;
-    PERFORM set_config('ebr.internal', coalesce(v_prev, 'off'), true);
-    UPDATE ebr.trigger_version
-    SET trigger_oid = (SELECT oid FROM pg_trigger WHERE tgrelid = t.tgrelid AND tgname = v_physical)
-    WHERE version_id = v_id;
-    IF p_kind <> 'regular' THEN
-        PERFORM ebr._pin_crossedition_function(t.tgfoid, p_edition, p_kind, t.nspname);
-    END IF;
-    PERFORM set_config('ebr._last_version', v_id::text, true);
-    RETURN v_id;
-END $$;
+LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_version_trigger_sql';
 
 -- Re-apply the crossedition pinning after CREATE OR REPLACE of a crossedition trigger function
 -- (CREATE OR REPLACE resets a function's SET clauses).
 CREATE FUNCTION ebr._repin_crossedition(p_function oid) RETURNS void
-LANGUAGE plpgsql AS $$
-DECLARE v record;
-BEGIN
-    FOR v IN SELECT DISTINCT tv.edition_name, tv.kind, tv.schema_name
-             FROM ebr.trigger_version tv JOIN pg_trigger tg ON tg.oid = tv.trigger_oid
-             WHERE tg.tgfoid = p_function AND tv.kind <> 'regular' LOOP
-        PERFORM ebr._pin_crossedition_function(p_function, v.edition_name, v.kind, v.schema_name);
-    END LOOP;
-END $$;
+LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_repin_crossedition';
 
 -- Is this table's schema enabled with editioned triggers?
 CREATE FUNCTION ebr._table_has_editioned_triggers(p_table oid) RETURNS boolean
-LANGUAGE sql STABLE AS $$
-    SELECT EXISTS (
-        SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-        JOIN ebr.enabled_schema s ON s.schema_name = n.nspname
-        WHERE c.oid = p_table AND c.relkind IN ('r', 'p', 'f') AND 'trigger' = ANY (s.editionable_types))
-$$;
+LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_table_has_editioned_triggers_sql';
 
-CREATE OR REPLACE FUNCTION ebr._on_trigger_ddl(p_tag text, p_trigger oid) RETURNS void
-LANGUAGE plpgsql AS $$
-DECLARE
-    t record;
-    v_kind text := coalesce(nullif(current_setting('ebr.crossedition_kind', true), ''), 'regular');
-BEGIN
-    SELECT tgname, tgrelid, tgisinternal, tgtype INTO t FROM pg_trigger WHERE oid = p_trigger;
-    IF FOUND AND (t.tgtype & 64) <> 0 AND EXISTS (SELECT 1 FROM ebr.editioning_view WHERE view_oid = t.tgrelid) THEN
-        PERFORM ebr._raise('42809', 'INSTEAD OF triggers cannot be created on an editioning view', 'ORA-25001');
-    END IF;
-    IF NOT FOUND OR t.tgisinternal OR NOT ebr._table_has_editioned_triggers(t.tgrelid) THEN RETURN; END IF;
-    IF EXISTS (SELECT 1 FROM ebr.trigger_version WHERE trigger_oid = p_trigger) THEN
-        IF p_tag = 'ALTER TRIGGER' THEN
-            PERFORM ebr._raise('0A000', format('trigger version %s cannot be renamed',
-                                              (SELECT physical_name FROM ebr.trigger_version WHERE trigger_oid = p_trigger)), NULL,
-                'Create the trigger under the new name and drop the old one.');
-        END IF;
-        RETURN;
-    END IF;
-    IF p_tag = 'CREATE TRIGGER' THEN
-        PERFORM ebr._version_trigger(p_trigger, ebr.current_edition(), v_kind,
-            current_query() ~* ('create\s+or\s+replace\s+(constraint\s+)?trigger\s+"?' || regexp_replace(t.tgname, '([^a-zA-Z0-9_])', '\\\1', 'g') || '"?(\s|$)'));
-    END IF;
-END $$;
+CREATE FUNCTION ebr._on_trigger_ddl(p_tag text, p_trigger oid) RETURNS void
+LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_on_trigger_ddl';
 
 -- Is there a regular version of (table, trigger) visible from the parent of p_edition?
 CREATE FUNCTION ebr._ancestor_trigger_visible(p_table oid, p_trigger name, p_edition text) RETURNS boolean
-LANGUAGE sql STABLE AS $$
-    SELECT coalesce((
-        SELECT NOT t.nonexistent FROM ebr.trigger_version t
-        JOIN unnest((ebr._chain(p_edition))[2:]) WITH ORDINALITY c(ed, i) ON c.ed = t.edition_name
-        WHERE t.table_oid = p_table AND t.trigger_name = p_trigger AND t.kind = 'regular'
-        ORDER BY c.i LIMIT 1), false)
-$$;
+LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_ancestor_trigger_visible_sql';
 
 -- After the physical trigger of a version in the current edition is gone: leave a NON-EXISTENT
 -- version when an ancestor version would otherwise show through (R-14), else forget it.
 CREATE FUNCTION ebr._forget_version(p_version integer) RETURNS void
-LANGUAGE plpgsql AS $$
-DECLARE v ebr.trigger_version;
-BEGIN
-    SELECT * INTO v FROM ebr.trigger_version WHERE version_id = p_version;
-    -- crossedition triggers always leave a NON-EXISTENT row (E12 step 12)
-    IF v.kind <> 'regular' OR ebr._ancestor_trigger_visible(v.table_oid, v.trigger_name, v.edition_name) THEN
-        UPDATE ebr.trigger_version SET nonexistent = true, physical_name = NULL, trigger_oid = NULL
-        WHERE version_id = p_version;
-    ELSE
-        DELETE FROM ebr.trigger_version WHERE version_id = p_version;
-    END IF;
-END $$;
+LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_forget_version_sql';
 
-CREATE OR REPLACE FUNCTION ebr._on_trigger_drop(p_trigger oid) RETURNS void
-LANGUAGE plpgsql AS $$
-DECLARE
-    v ebr.trigger_version;
-    v_cur text;
-BEGIN
-    SELECT * INTO v FROM ebr.trigger_version WHERE trigger_oid = p_trigger;
-    IF NOT FOUND THEN RETURN; END IF;
-    v_cur := ebr.current_edition();
-    IF v.edition_name <> v_cur THEN
-        PERFORM ebr._raise('55000', format('cannot drop trigger version %s from edition %s: it belongs to edition %s',
-                                           v.physical_name, v_cur, v.edition_name), NULL,
-            format('To drop trigger %s in edition %s only: CALL ebr.drop_trigger(%L, %L).', v.trigger_name, v_cur, v.trigger_name, v.table_name));
-    END IF;
-    PERFORM ebr._forget_version(v.version_id);
-END $$;
+CREATE FUNCTION ebr._on_trigger_drop(p_trigger oid) RETURNS void
+LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_on_trigger_drop';
 
 -- DROP TRIGGER name ON table, per edition (E06 6.4).
 CREATE PROCEDURE ebr.drop_trigger(p_trigger name, p_table regclass)
-LANGUAGE plpgsql AS $$
-DECLARE
-    v_cur text := ebr.current_edition();
-    v ebr.trigger_version;
-    v_prev text := current_setting('ebr.internal', true);
-BEGIN
-    SELECT t.* INTO v FROM ebr.trigger_version t
-    JOIN unnest(ebr._chain(v_cur)) WITH ORDINALITY c(ed, i) ON c.ed = t.edition_name
-    WHERE t.table_oid = p_table AND t.trigger_name = p_trigger AND (t.kind = 'regular' OR t.edition_name = v_cur)
-    ORDER BY c.i LIMIT 1;
-    IF NOT FOUND OR v.nonexistent THEN
-        PERFORM ebr._raise('42704', format('trigger "%s" for table "%s" does not exist in edition %s', p_trigger, p_table, v_cur), 'ORA-04080');
-    END IF;
-    IF v.edition_name = v_cur THEN
-        PERFORM ebr._internal(true);
-        EXECUTE format('DROP TRIGGER %I ON %s', v.physical_name, p_table);
-        PERFORM set_config('ebr.internal', coalesce(v_prev, 'off'), true);
-        PERFORM ebr._forget_version(v.version_id);
-    ELSE
-        INSERT INTO ebr.trigger_version (table_oid, schema_name, table_name, trigger_name, edition_name, kind, nonexistent)
-        SELECT v.table_oid, v.schema_name, v.table_name, v.trigger_name, v_cur, 'regular', true;
-    END IF;
-END $$;
+LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_drop_trigger';
 
 -- ALTER TRIGGER name ENABLE | DISABLE, for the version the current edition sees. An inherited
 -- version is actualized first, as Oracle does (R-12).
 CREATE PROCEDURE ebr.set_trigger_enabled(p_trigger name, p_table regclass, p_enabled boolean)
-LANGUAGE plpgsql AS $$
-DECLARE
-    v_cur text := ebr.current_edition();
-    v ebr.trigger_version;
-    v_prev text := current_setting('ebr.internal', true);
-BEGIN
-    SELECT t.* INTO v FROM ebr.trigger_version t
-    JOIN unnest(ebr._chain(v_cur)) WITH ORDINALITY c(ed, i) ON c.ed = t.edition_name
-    WHERE t.table_oid = p_table AND t.trigger_name = p_trigger AND (t.kind = 'regular' OR t.edition_name = v_cur)
-    ORDER BY c.i LIMIT 1;
-    IF NOT FOUND OR v.nonexistent THEN
-        PERFORM ebr._raise('42704', format('trigger "%s" for table "%s" does not exist in edition %s', p_trigger, p_table, v_cur), 'ORA-04080');
-    END IF;
-    IF v.edition_name <> v_cur THEN
-        -- Oracle R-12 / E06 6.5: enabling or disabling an inherited trigger actualizes it
-        PERFORM ebr._rebind_trigger(v.version_id, v_cur, v.edition_name);
-        SELECT t.* INTO v FROM ebr.trigger_version t
-        WHERE t.table_oid = p_table AND t.trigger_name = p_trigger AND t.edition_name = v_cur;
-    END IF;
-    PERFORM ebr._internal(true);
-    EXECUTE format('ALTER TABLE %s %s TRIGGER %I', p_table, CASE WHEN p_enabled THEN 'ENABLE' ELSE 'DISABLE' END, v.physical_name);
-    PERFORM set_config('ebr.internal', coalesce(v_prev, 'off'), true);
-END $$;
+LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_set_trigger_enabled';
 
 -- Copy a regular trigger version so that it runs the new version of its function (dependent
 -- rebinding for triggers, see 60_dependents.sql). In place when p_edition is the version's own.
 CREATE FUNCTION ebr._rebind_trigger(p_version integer, p_edition text, p_render_edition text) RETURNS void
-LANGUAGE plpgsql AS $$
-DECLARE
-    v ebr.trigger_version;
-    v_def text;
-    v_prev_path text;
-    v_prev text := current_setting('ebr.internal', true);
-    v_id integer;
-    v_physical name;
-BEGIN
-    SELECT * INTO v FROM ebr.trigger_version WHERE version_id = p_version;
-    v_prev_path := ebr._push_path(p_render_edition, v.schema_name);
-    IF v.edition_name = p_edition THEN
-        v_id := v.version_id;
-        v_physical := v.physical_name;
-    ELSE
-        v_physical := ebr._physical_trigger_name(v.trigger_name, p_edition, 'regular');
-        INSERT INTO ebr.trigger_version (table_oid, schema_name, table_name, trigger_name, edition_name, kind, physical_name)
-        VALUES (v.table_oid, v.schema_name, v.table_name, v.trigger_name, p_edition, 'regular', v_physical)
-        ON CONFLICT (table_oid, trigger_name, edition_name)
-        DO UPDATE SET physical_name = excluded.physical_name, nonexistent = false
-        RETURNING version_id INTO v_id;
-    END IF;
-    v_def := ebr._versioned_triggerdef(v.trigger_oid, v_physical, v_id);
-    PERFORM ebr._pop_path(v_prev_path);
-    PERFORM ebr._internal(true);
-    IF v.edition_name = p_edition THEN
-        EXECUTE format('DROP TRIGGER %I ON %s', v.physical_name, v.table_oid::regclass);
-    END IF;
-    v_prev_path := ebr._push_path(p_edition, v.schema_name);
-    EXECUTE v_def;
-    PERFORM ebr._pop_path(v_prev_path);
-    PERFORM set_config('ebr.internal', coalesce(v_prev, 'off'), true);
-    UPDATE ebr.trigger_version
-    SET trigger_oid = (SELECT oid FROM pg_trigger WHERE tgrelid = v.table_oid AND tgname = v_physical)
-    WHERE version_id = v_id;
-END $$;
+LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_rebind_trigger_sql';
 
 -- Existing triggers of a newly enabled schema become root versions.
-CREATE OR REPLACE FUNCTION ebr._after_enable(p_schema name) RETURNS void
-LANGUAGE plpgsql AS $$
-DECLARE
-    t record;
-    v_root text := (SELECT edition_name FROM ebr.layer WHERE schema_name = p_schema AND layer_schema = p_schema);
-BEGIN
-    IF NOT 'trigger' = ANY (ebr._editionable_types(p_schema)) THEN RETURN; END IF;
-    FOR t IN SELECT tg.oid FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid
-             WHERE c.relnamespace = p_schema::regnamespace AND c.relkind IN ('r', 'p', 'f') AND NOT tg.tgisinternal
-             ORDER BY tg.oid LOOP
-        PERFORM ebr._version_trigger(t.oid, v_root, 'regular', false);
-    END LOOP;
-END $$;
+CREATE FUNCTION ebr._after_enable(p_schema name) RETURNS void
+LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_after_enable';
 
-CREATE OR REPLACE FUNCTION ebr._before_drop_edition(p_edition text) RETURNS void
-LANGUAGE plpgsql AS $$
-DECLARE
-    v record;
-    v_prev text := current_setting('ebr.internal', true);
-BEGIN
-    PERFORM ebr._internal(true);
-    FOR v IN SELECT tv.physical_name, tv.table_oid FROM ebr.trigger_version tv
-             JOIN pg_trigger tg ON tg.oid = tv.trigger_oid
-             WHERE tv.edition_name = p_edition LOOP
-        EXECUTE format('DROP TRIGGER %I ON %s', v.physical_name, v.table_oid::regclass);
-    END LOOP;
-    PERFORM set_config('ebr.internal', coalesce(v_prev, 'off'), true);
-    DELETE FROM ebr.trigger_version WHERE edition_name = p_edition;
-END $$;
+CREATE FUNCTION ebr._before_drop_edition(p_edition text) RETURNS void
+LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_before_drop_edition';
 
 -- DBA_TRIGGERS across editions, with the crossedition attribute.
 CREATE VIEW ebr.triggers_ae AS
