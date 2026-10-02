@@ -1,7 +1,9 @@
-# pg_ebr: SQL-only extension built with PGXS.
-# The install script is assembled from src/*.sql in file-name order, so each concern has its own file.
+# pg_ebr: Oracle Edition-Based Redefinition for PostgreSQL. C library pg_ebr.so (trigger dispatch,
+# hooks) plus an install script assembled from src/*.sql in file-name order. Built with PGXS.
 EXTENSION = pg_ebr
 EXTVERSION = 0.1.0
+MODULE_big = pg_ebr
+OBJS = pg_ebr.o
 DATA_built = sql/$(EXTENSION)--$(EXTVERSION).sql
 
 TESTS = $(sort $(wildcard test/sql/[0-9]*.sql))

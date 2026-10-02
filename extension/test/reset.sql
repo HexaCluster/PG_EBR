@@ -21,10 +21,6 @@ BEGIN
 END $$;
 SET search_path = "$user", public;
 CREATE EXTENSION pg_ebr;
--- the whole suite also runs with the C dispatch: PGOPTIONS='-c ebr.test_native=on'
-DO $$ BEGIN
-  IF current_setting('ebr.test_native', true) = 'on' THEN CALL ebr.set_native_dispatch(true); END IF;
-END $$;
 DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'regress_ebr_app') THEN CREATE ROLE regress_ebr_app LOGIN; END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'regress_ebr_dev') THEN CREATE ROLE regress_ebr_dev LOGIN; END IF;

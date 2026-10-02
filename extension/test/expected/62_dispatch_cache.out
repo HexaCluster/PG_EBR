@@ -1,17 +1,15 @@
--- NFR-03: the optional C dispatch (native/pg_ebr_native.c) decides exactly like the PL/pgSQL
--- reference, and its per-session cache follows changes made by this and by other sessions.
+-- NFR-03: the C dispatch (pg_ebr.c) keeps a per-session cache of the registry; it follows changes
+-- made by this and by other sessions.
 \i test/reset.sql
 -- Shared by every test file: start from a clean extension and a clean set of test schemas,
 -- then load the assertion helpers. Kept quiet so expected outputs stay short.
 \set ECHO none
 CREATE EXTENSION dblink;
 CREATE EXTENSION
-CALL ebr.set_native_dispatch(true);
-CALL
-SELECT ebr_test.eq(ebr.native_dispatch(), true, 'C dispatch active');
-          eq           
------------------------
- ok: C dispatch active
+SELECT ebr_test.eq((SELECT l.lanname FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.oid = 'ebr.trigger_fires(integer)'::regprocedure)::text, 'c', 'dispatch is the C function');
+               eq               
+--------------------------------
+ ok: dispatch is the C function
 (1 row)
 
 CREATE SCHEMA hr;
@@ -126,29 +124,6 @@ SELECT dblink_disconnect('other');
  dblink_disconnect 
 -------------------
  OK
-(1 row)
-
--- the setting survives in the registry, and the switch back restores the reference
-SELECT ebr_test.eq((SELECT value FROM ebr.setting WHERE name = 'native_dispatch'), 'on', 'setting recorded for after_restore');
-                   eq                   
-----------------------------------------
- ok: setting recorded for after_restore
-(1 row)
-
-CALL ebr.set_native_dispatch(false);
-CALL
-SELECT ebr_test.eq(ebr.native_dispatch(), false, 'PL/pgSQL dispatch restored');
-               eq               
---------------------------------
- ok: PL/pgSQL dispatch restored
-(1 row)
-
-INSERT INTO t VALUES (7);
-INSERT 0 1
-SELECT ebr_test.eq(ebr_test.fired(7), 'T1 v2 row 7', 'same decision after switching back');
-                   eq                   
-----------------------------------------
- ok: same decision after switching back
 (1 row)
 
 RESET search_path;

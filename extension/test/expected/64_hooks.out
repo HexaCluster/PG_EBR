@@ -1,14 +1,10 @@
--- Step 2 of the native track: the ProcessUtility hook of pg_ebr_native (ebr.native_hooks = on).
+-- The ProcessUtility hook of pg_ebr.c (ebr.hooks, on by default).
 -- Native DROP / ENABLE / DISABLE of triggers by logical name, and implicit actualization of an
 -- inherited object on ALTER, COMMENT, GRANT and OWNER TO (Oracle R-12).
 \i test/reset.sql
 -- Shared by every test file: start from a clean extension and a clean set of test schemas,
 -- then load the assertion helpers. Kept quiet so expected outputs stay short.
 \set ECHO none
-LOAD 'pg_ebr_native';
-LOAD
-SET ebr.native_hooks = on;
-SET
 CREATE SCHEMA hr;
 CREATE SCHEMA
 CALL ebr.enable_editions('hr');
@@ -167,7 +163,7 @@ CREATE FUNCTION k() RETURNS text LANGUAGE sql AS $$ SELECT 'k' $$;
 CREATE FUNCTION
 CALL ebr.set_edition('v2');
 CALL
-SET ebr.native_hooks = off;
+SET ebr.hooks = off;
 SET
 SELECT ebr_test.err($$ALTER FUNCTION k() STABLE$$, '55000', 'hooks off: inherited object refused as before');
                                                                         err                                                                        
@@ -181,7 +177,7 @@ SELECT ebr_test.err($$DROP TRIGGER t2 ON t$$, '42704', 'hooks off: logical trigg
  ok: hooks off: logical trigger names unknown to PostgreSQL [42704] trigger "t2" for table "t" does not exist
 (1 row)
 
-RESET ebr.native_hooks;
+RESET ebr.hooks;
 RESET
 RESET search_path;
 RESET

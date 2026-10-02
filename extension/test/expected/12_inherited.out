@@ -1,8 +1,11 @@
--- OBJ-04: ALTER / COMMENT on an inherited object is refused with a hint.
+-- OBJ-04: with the hooks off, ALTER / COMMENT on an inherited object is refused by the event
+-- triggers (the safety net under the hooks; with the hooks on they actualize, see 64).
 \i test/reset.sql
 -- Shared by every test file: start from a clean extension and a clean set of test schemas,
 -- then load the assertion helpers. Kept quiet so expected outputs stay short.
 \set ECHO none
+SET ebr.hooks = off;
+SET
 CREATE SCHEMA hr;
 CREATE SCHEMA
 CALL ebr.enable_editions('hr');
@@ -57,5 +60,7 @@ SELECT ebr_test.eq((SELECT provolatile FROM pg_proc WHERE oid = 'hr.f()'::regpro
  ok: root version unchanged
 (1 row)
 
+RESET ebr.hooks;
+RESET
 RESET search_path;
 RESET

@@ -1,5 +1,7 @@
--- OBJ-04: ALTER / COMMENT on an inherited object is refused with a hint.
+-- OBJ-04: with the hooks off, ALTER / COMMENT on an inherited object is refused by the event
+-- triggers (the safety net under the hooks; with the hooks on they actualize, see 64).
 \i test/reset.sql
+SET ebr.hooks = off;
 CREATE SCHEMA hr;
 CALL ebr.enable_editions('hr');
 CALL ebr.set_edition('ora$base');
@@ -15,4 +17,5 @@ CALL ebr.actualize('function', 'f()');
 ALTER FUNCTION f() STABLE;
 SELECT ebr_test.eq((SELECT provolatile FROM pg_proc WHERE oid = '"hr$v2".f()'::regprocedure)::text, 's', 'after actualize the edition copy can be altered');
 SELECT ebr_test.eq((SELECT provolatile FROM pg_proc WHERE oid = 'hr.f()'::regprocedure)::text, 'v', 'root version unchanged');
+RESET ebr.hooks;
 RESET search_path;

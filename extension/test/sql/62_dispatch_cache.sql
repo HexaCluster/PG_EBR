@@ -1,9 +1,8 @@
--- NFR-03: the optional C dispatch (native/pg_ebr_native.c) decides exactly like the PL/pgSQL
--- reference, and its per-session cache follows changes made by this and by other sessions.
+-- NFR-03: the C dispatch (pg_ebr.c) keeps a per-session cache of the registry; it follows changes
+-- made by this and by other sessions.
 \i test/reset.sql
 CREATE EXTENSION dblink;
-CALL ebr.set_native_dispatch(true);
-SELECT ebr_test.eq(ebr.native_dispatch(), true, 'C dispatch active');
+SELECT ebr_test.eq((SELECT l.lanname FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.oid = 'ebr.trigger_fires(integer)'::regprocedure)::text, 'c', 'dispatch is the C function');
 CREATE SCHEMA hr;
 CALL ebr.enable_editions('hr');
 CALL ebr.set_edition('ora$base');
@@ -39,10 +38,4 @@ CALL ebr.drop_trigger('t9', 't');
 SELECT dblink_exec('other', $$INSERT INTO t VALUES (6)$$);
 SELECT ebr_test.eq(ebr_test.fired(6), 'T1 v2 row 6', 'and sees its drop');
 SELECT dblink_disconnect('other');
--- the setting survives in the registry, and the switch back restores the reference
-SELECT ebr_test.eq((SELECT value FROM ebr.setting WHERE name = 'native_dispatch'), 'on', 'setting recorded for after_restore');
-CALL ebr.set_native_dispatch(false);
-SELECT ebr_test.eq(ebr.native_dispatch(), false, 'PL/pgSQL dispatch restored');
-INSERT INTO t VALUES (7);
-SELECT ebr_test.eq(ebr_test.fired(7), 'T1 v2 row 7', 'same decision after switching back');
 RESET search_path;

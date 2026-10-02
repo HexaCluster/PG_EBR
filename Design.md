@@ -15,7 +15,7 @@ PostgreSQL has no editions, and pg_ebr may not change PostgreSQL's source code o
 - functions' `SET` clauses;
 - the catalog functions (`pg_get_viewdef`, `pg_get_functiondef`, `pg_get_triggerdef`).
 
-The extension is SQL and PL/pgSQL (D-001). An optional C library takes over the per-row hot path (D-022, section 7a). Later steps may use *existing* PostgreSQL hooks; nothing changes PostgreSQL core.
+The extension is a C library (`pg_ebr.so`) for the per-row hot path and the hooks, plus SQL and PL/pgSQL for everything else (D-027). It uses existing PostgreSQL hooks and APIs only; nothing changes PostgreSQL core. Custom C extensions are required, so managed PostgreSQL services are out of scope.
 
 Before the design was fixed, two things were established by experiment:
 
@@ -143,7 +143,7 @@ Physical names encode Oracle's firing order (D-015, R-26), because PostgreSQL fi
 
 `ebr.trigger_fires(id)` decides, in this order:
 
-1. **Inside a crossedition trigger body** (the function carries `SET ebr.xt_context`): regular triggers never fire. Forward triggers fire only if defined in editions below the body's edition; reverse triggers only if defined in editions above it (R-28).
+1. **Inside a crossedition trigger body** (tracked by the library's fmgr hook): regular triggers never fire. Forward triggers fire only if defined in editions below the body's edition; reverse triggers only if defined in editions above it (R-28).
 2. **While a forward trigger is being applied:** only that trigger fires (R-29).
 3. **Forward trigger:** fires when the session's edition is a proper ancestor of the trigger's edition (R-25).
 4. **Reverse trigger:** fires when the session's edition is the trigger's edition or a descendant (R-25).
@@ -151,61 +151,40 @@ Physical names encode Oracle's firing order (D-015, R-26), because PostgreSQL fi
 
 Native `CREATE [OR REPLACE] TRIGGER` creates the version for the current edition. Drop and enable go through `ebr.drop_trigger` and `ebr.set_trigger_enabled`, because the user does not know the physical name. Existing triggers become root-edition versions when a schema is enabled.
 
-**Cost of the PL/pgSQL check:** measured with 100,000 inserts against a plain trigger (0.48 microseconds per row), it adds 12.5 microseconds per row and version in the root edition and 14.2 from a child edition. That is why section 7a exists.
+## 7a. The C library
 
-## 7a. Native dispatch (optional C library)
-
-`native/pg_ebr_native.c` implements the same decision in C. It reads the registry and the edition tree once into a per-backend memory cache.
+`extension/pg_ebr.c` implements `ebr.trigger_fires` from a per-backend memory cache of the registry and the edition tree.
 
 **Keeping the cache correct**
 - Every statement that changes `ebr.edition`, `ebr.layer`, `ebr.enabled_schema`, `ebr.setting` or `ebr.trigger_version` touches the small table `ebr.registry_gen`, through a statement trigger.
-- PostgreSQL delivers the resulting relcache invalidation to every backend. The library registers for it with `CacheRegisterRelcacheCallback`, an existing extension API.
+- PostgreSQL delivers the resulting relcache invalidation to every backend. The library registers for it with `CacheRegisterRelcacheCallback`.
 - The session's edition is recomputed only when `search_path` or the current user changes.
-- The crossedition context and the apply mode are held in the library (D-026), so a session cannot fake them:
-  - while a crossedition trigger body runs, the existing fmgr hook keeps a context stack (`needs_fmgr_hook` marks the functions of registered crossedition trigger versions);
-  - apply mode is held by `ebr._native_apply`, which builds its own `UPDATE` from the registry and catalogs, runs it with the caller's privileges, and fires only the applied trigger.
-  - The settings `ebr.xt_context` and `ebr.apply_trigger` are used only by the PL/pgSQL dispatch.
 
-**Switching it on and off**
-- `CALL ebr.set_native_dispatch(true)` replaces the body of `ebr.trigger_fires` with the C function and keeps its OID, so existing trigger versions use it at once.
-- `false` regenerates the PL/pgSQL version from the reference `ebr._trigger_fires_sql`.
-- The choice is stored in `ebr.setting` and re-applied by `ebr.after_restore()`.
+**Trigger context that a session cannot fake (D-026)**
+- While a crossedition trigger body runs, the existing fmgr hook keeps a context stack in library memory (`needs_fmgr_hook` marks the functions of registered crossedition trigger versions). This gives rule R-28.
+- Apply mode (R-29) is held by `ebr._apply_forward` while it runs. That function builds its own `UPDATE` from the registry and catalogs, never from caller input, and runs it with the caller's privileges.
+- Neither is a session setting, so no `SET` can switch triggers off.
 
-**Verification**
-- The full test suite runs with both implementations, with identical expected output.
-- A dedicated test checks that one session's cache follows changes made by another session.
-- On the benchmark the check costs 0.02 microseconds per row and version on bulk inserts, and 0.53 on single-row statements (PL/pgSQL: 11.9 to 18.4).
+**Cost** (`bench/trigger_dispatch.sql`, against the same trigger as a plain trigger)
+- Bulk inserts: 0.02 to 0.03 microseconds per row and version.
+- Five versions on one table: 0.32.
+- Single-row statements: 0.57.
+- The first design did this check in PL/pgSQL, at 12 to 18 microseconds per row and version. That is why the library exists.
 
-## 7b. Hooks (optional, existing PostgreSQL hooks only)
+## 7b. Hooks (existing PostgreSQL hooks)
 
-The library also installs two hooks. They are active only when `ebr.native_hooks = on`, a superuser setting that is off by default. Load the library in every session with `session_preload_libraries` or `shared_preload_libraries` (D-024). The hooks:
+The library installs two hooks. They are active while `ebr.hooks` is on, which is the default; the setting is superuser-only. Load the library in every session with `shared_preload_libraries` (or `session_preload_libraries`) so they apply from the first statement. The hooks:
 - stand aside while an extension script runs and during pg_ebr's own DDL;
-- take every decision through a SQL helper in pg_ebr, so C only routes.
+- take every decision through a SQL helper, so C only routes (D-024).
 
-**ProcessUtility hook**
-- `DROP TRIGGER t ON tab` with a logical name becomes `ebr.drop_trigger` (`IF EXISTS` included). Physical names still go through the event triggers.
-- `ALTER TABLE tab ENABLE / DISABLE TRIGGER t` is translated to the current edition's physical trigger, actualizing an inherited version first (Oracle R-12, E06 6.5).
-- `ALTER FUNCTION / PROCEDURE`, `ALTER VIEW`, `COMMENT ON`, `ALTER ... OWNER TO` and `GRANT / REVOKE` resolve their target first. An inherited editioned object is actualized into the current edition, and the original statement then runs against the copy.
-- A schema-qualified `GRANT` / `REVOKE` that names another edition's version is refused, because the change would leak into that edition.
-
-**post_parse_analyze hook (R-10)**
-- After PostgreSQL resolves a query, references to editioned functions, procedures (`CALL`) and views that resolved to the root version in a base schema are replaced by the version the session's edition sees. This covers schema-qualified names, inside inherited PL/pgSQL code too.
-- Prepared statements are re-analysed by PostgreSQL when `search_path` changes, and follow the new edition.
-- The replacement needs the same column shape (views) or result type (functions), otherwise an error asks for the unqualified name. Analysis has already fixed column positions and types.
-- An object dropped in the edition gives "does not exist".
-- Explicit layer names (`"app$v2".f()`) are left alone (D-025).
-- Resolutions are cached per session and cleared on any function or relation change.
-
-**Not covered yet**
-- Types and casts in qualified form.
-- A plan cached before a new version appeared in the session's edition keeps the old version until it is invalidated or the edition changes, as with PostgreSQL's own name shadowing (L-21).
+With `ebr.hooks = off`, the event triggers underneath stay in force as the safety net: they refuse changes to inherited objects instead of copying them.
 
 ## 8. Crossedition triggers and editioning views
 
 **Crossedition triggers**
 - Defined only on tables (R-23).
 - Not inherited: they exist only in their own edition, and a drop leaves a NON-EXISTENT row (R-24).
-- Their bodies resolve names in their own edition (R-27). pg_ebr pins the trigger function with `SET search_path` to its edition's chain, and with `SET ebr.xt_context = '<kind>:<edition>'` for rule R-28 (D-018). `CREATE OR REPLACE FUNCTION` resets a function's `SET` clauses, so the pinning is re-applied after every replace.
+- Their bodies resolve names in their own edition (R-27). pg_ebr pins the trigger function with `SET search_path` to its edition's chain (D-018); rule R-28 comes from the fmgr hook (section 7a). `CREATE OR REPLACE FUNCTION` resets a function's `SET` clauses, so the pinning is re-applied after every replace.
 - `ebr.apply_crossedition_trigger` runs `UPDATE t SET c = c` with only the named trigger firing. With `batch_size`, it walks the primary key and commits after each batch.
 
 **Editioning views** (R-20 to R-22)
@@ -314,51 +293,47 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | D-015 | Physical trigger names encode the crossedition firing order |
 | D-016 | Dependents that no longer compile become INVALID markers |
 | D-017 | USE checked per edition; default edition needs no grant; root not special |
-| D-018 | Crossedition functions pinned with `SET search_path` and `SET ebr.xt_context`, re-pinned after replace |
+| D-018 | Crossedition functions pinned with `SET search_path`, re-pinned after replace |
 | D-019 | Dump and restore through configuration tables, `regclass` columns and `ebr.after_restore()` |
 | D-020 | Redefining a trigger function creates a trigger version in that edition |
-| D-022 | Optional C library for the per-row dispatch; PL/pgSQL stays the reference and fallback; later steps may use existing hooks |
+| D-022 | C implementation of the per-row dispatch (cached registry); existing hooks allowed |
 | D-023 | Registry writes through row-level security tied to object ownership |
-| D-024 | Hooks opt-in (`ebr.native_hooks`); decisions in SQL helpers, C only routes |
+| D-024 | Hooks behind `ebr.hooks` (on by default); decisions in SQL helpers, C only routes |
 | D-025 | Qualified-name resolution swaps only root-version references in base schemas, with a shape check |
-| D-026 | With the C dispatch, trigger context is held in the library (fmgr hook, C apply), not in session settings |
+| D-026 | Trigger context held in the library (fmgr hook, C apply), not in session settings |
+| D-027 | The C library is required; no pure-SQL mode; managed services out of scope |
 
 ## 12. Limitations
 
 | ID | Limitation | Workaround |
 |---|---|---|
-| L-01 | Without the hooks, a schema-qualified reference (`app.f()`) always means the root edition's version; with them, types and casts still do | Turn on the hooks, or use unqualified names; `ebr.lint()` finds offenders |
+| L-01 | Schema-qualified references to types (and casts to them) still mean the root edition's version; with `ebr.hooks = off`, all qualified references do | Unqualified names; `ebr.lint()` finds offenders |
 | L-02 | A function with its own `SET search_path` ignores the session edition | Remove the clause; `ebr.lint()` reports it |
 | L-03 | Oracle-only statements are procedures | See section 3 |
 | L-04 | A dropped type reports "is only a shell"; markers fail when used, not when parsed | None needed |
 | L-05 | No row triggers on editioning views | Table triggers, which are editioned |
 | L-06 | No FOLLOWS / PRECEDES | Name triggers in the order they must fire |
-| L-07 | Without the hooks, ALTER / COMMENT on an inherited object are refused, and GRANT changes the parent's version | Turn on the hooks, or `CALL ebr.actualize(...)` first |
+| L-07 | With `ebr.hooks = off`, ALTER / COMMENT on an inherited object are refused, and GRANT changes the parent's version | Keep the hooks on, or `CALL ebr.actualize(...)` first |
 | L-08 | Routines can be overloaded: a new signature adds an overload | `ebr.drop_object` the old signature in the new edition |
 | L-09 | No packages, synonyms, libraries | Package members become functions |
 | L-10 | No per-object NONEDITIONABLE; no evaluation editions | Opt a type out with `types => ...` |
 | L-11 | Dropping a column used by old-edition views needs CASCADE | Retire the old edition first |
 | L-12 | Dependents are rebound eagerly; failures become INVALID at once | Redefine them in the edition |
 | L-13 | Edition names are lower case | None |
-| L-14 | Installing needs a superuser (event triggers) | On managed services, a role allowed to create event triggers, and pg_tle or similar |
+| L-14 | Installing needs a superuser and a server that allows custom C extensions; managed PostgreSQL services are not supported | Self-managed PostgreSQL |
 | L-15 | Another session's use of an edition cannot be seen when dropping it | Move the default, revoke USE, wait, then drop |
 | L-16 | SESSION_EDITION falls back to the current edition if `set_edition` was never called | Call `ebr.set_edition` once per session |
 | L-17 | The "top-level statement only" rule for switching editions is not enforced | None needed |
 | L-18 | Restore needs `PGOPTIONS='-c ebr.internal=on'` and `CALL ebr.after_restore()` | See the README |
-| L-19 | Pure-SQL mode only: the context settings (`ebr.apply_trigger`, `ebr.xt_context`) can be set by any session, which can suppress editioned triggers on DML it may run | Use the C dispatch, which ignores them (D-026). `ebr.internal` only bypasses pg_ebr's own DDL rules for objects the user may change anyway |
-| L-20 | The hooks need the C library in every session | The SQL behaviour remains the fallback |
+| L-19 | `ebr.internal` (pg_ebr's own DDL marker) can be set by a session; it only bypasses pg_ebr's DDL placement rules for objects that session may change anyway | None needed: not a security boundary |
+| L-20 | The hooks apply from the first statement only when the library is preloaded | `shared_preload_libraries` (or `session_preload_libraries`) |
 | L-21 | A plan cached before a new version appeared keeps the old version until invalidated or the edition changes | Switch edition or reconnect after a release |
 
 ## 13. How it is built and tested
 
-**Test passes.** `scripts/build_and_test.sh` runs the suite three times:
-- with the PL/pgSQL dispatch;
-- with the C dispatch;
-- with the C dispatch and the hooks on in every session. This pass leaves out the one test that asserts the refusals the hooks replace.
+**Test runs.** `scripts/build_and_test.sh` builds and installs the extension, runs the suite with the library loaded in every session, then runs the dump / restore test.
 
-It then runs the dump / restore test.
-
-**Sources.** `extension/src/*.sql` is assembled in name order into `sql/pg_ebr--0.1.0.sql`:
+**Sources.** `extension/pg_ebr.c` is the C library. `extension/src/*.sql` is assembled in name order into `sql/pg_ebr--0.1.0.sql`:
 
 | File | Contents |
 |---|---|
@@ -394,7 +369,7 @@ A result becomes an expected output only through `scripts/accept.sh`, after revi
 | XT | crossedition triggers |
 | DICT | dictionary |
 | NFR-02 | dump, restore, uninstall |
-| NFR-03 | performance |
+| NFR-03 | performance (dispatch cache) |
 | NFR-04 | Oracle conformance |
 
 **Conformance.** Oracle's classic upgrade example (splitting a phone number while the old application runs) is replayed step by step in `50_e12_upgrade`:

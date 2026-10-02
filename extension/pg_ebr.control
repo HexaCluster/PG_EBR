@@ -1,6 +1,7 @@
 # pg_ebr: Oracle Edition-Based Redefinition for PostgreSQL
 comment = 'Oracle-style Edition-Based Redefinition: editions, editioned objects and triggers, editioning views, crossedition triggers'
 default_version = '0.1.0'
+module_pathname = '$libdir/pg_ebr'
 relocatable = false
 schema = ebr
 superuser = true
