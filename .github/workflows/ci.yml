@@ -50,7 +50,11 @@ jobs:
           pg_lsclusters -h | while read -r ver name rest; do
             [ "$ver" = "${{ matrix.pg }}" ] || sudo pg_dropcluster --stop "$ver" "$name"
           done
-          sudo pg_ctlcluster ${{ matrix.pg }} main start || true
+          # runner images turn off automatic cluster creation, so create it when missing
+          if ! pg_lsclusters -h | awk -v v=${{ matrix.pg }} '$1==v && $2=="main" {f=1} END {exit !f}'; then
+            sudo pg_createcluster ${{ matrix.pg }} main
+          fi
+          sudo pg_ctlcluster ${{ matrix.pg }} main start
           pg_lsclusters
           echo "PGPORT=$(pg_lsclusters -h | awk -v v=${{ matrix.pg }} '$1==v {print $3}')" >> "$GITHUB_ENV"
           echo "/usr/lib/postgresql/${{ matrix.pg }}/bin" >> "$GITHUB_PATH"
