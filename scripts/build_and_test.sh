@@ -18,6 +18,9 @@ LOG="$LOGDIR/run_$STAMP.log"
   make -s clean >/dev/null 2>&1
   make -s || { echo "BUILD FAILED"; exit 2; }
   sudo make -s install || { echo "INSTALL FAILED"; exit 3; }
+  if [ -d "$HERE/native" ]; then
+    ( cd "$HERE/native" && make -s clean >/dev/null 2>&1; make -s 2>&1 | grep -iE "warning|error"; sudo make -s install ) || { echo "NATIVE BUILD FAILED"; exit 4; }
+  fi
   if [ $# -gt 0 ]; then
     make -s installcheck REGRESS="$*"
   else
@@ -26,6 +29,10 @@ LOG="$LOGDIR/run_$STAMP.log"
   rc=$?
   if [ $rc -ne 0 ] && [ -f test/out/regression.diffs ]; then
     echo "== regression.diffs"; cat test/out/regression.diffs
+  fi
+  if [ $rc -eq 0 ] && [ $# -eq 0 ] && [ -d "$HERE/native" ]; then
+    echo "== same suite with the C dispatch (pg_ebr_native)"
+    PGOPTIONS='-c ebr.test_native=on' make -s installcheck || { rc=1; echo "== regression.diffs (native)"; cat test/out/regression.diffs; }
   fi
   if [ $# -eq 0 ]; then
     echo "== dump / restore (NFR-02)"

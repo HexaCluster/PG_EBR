@@ -45,7 +45,10 @@ CREATE FUNCTION ebr._session_chain() RETURNS text[]
 LANGUAGE sql STABLE AS $$ SELECT ebr._chain(ebr.current_edition()) $$;
 
 -- Does trigger version p_version fire for the current statement? (R-19, R-25, R-28, R-29)
-CREATE FUNCTION ebr.trigger_fires(p_version integer) RETURNS boolean
+-- This PL/pgSQL function is the reference implementation. ebr.trigger_fires, the function the
+-- triggers call, is generated from it below; ebr.set_native_dispatch(true) swaps it for the C
+-- implementation in native/pg_ebr_native.c (same decision, cached).
+CREATE FUNCTION ebr._trigger_fires_sql(p_version integer) RETURNS boolean
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
     v ebr.trigger_version;
@@ -88,6 +91,12 @@ BEGIN
     WHERE t.table_oid = v.table_oid AND t.trigger_name = v.trigger_name AND t.kind = 'regular'
     ORDER BY c.i LIMIT 1;
     RETURN v_nearest = p_version;
+END $$;
+
+DO $$
+BEGIN
+    EXECUTE replace(pg_get_functiondef('ebr._trigger_fires_sql(integer)'::regprocedure),
+                    'ebr._trigger_fires_sql(', 'ebr.trigger_fires(');
 END $$;
 
 -- Turn the definition of physical trigger p_trigger into the definition of version p_version:

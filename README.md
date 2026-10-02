@@ -5,7 +5,7 @@
 pg_ebr lets several versions of an application's database code (views, functions, procedures, types and triggers) live side by side in one database. Each session chooses its *edition*. Tables stay shared, and crossedition triggers keep old and new column layouts in step while both application versions run. This is the Oracle technique for online application upgrades, and pg_ebr brings it to PostgreSQL:
 
 - no changes to PostgreSQL source code and no new hooks;
-- SQL and PL/pgSQL only (no C);
+- SQL and PL/pgSQL, with an optional C library for the per-row hot path;
 - standard `CREATE EXTENSION pg_ebr`.
 
 > **Status:** version 0.1.0, experimental. Built and tested on PostgreSQL 18.6. The Oracle reference behaviour was verified on Oracle Database 23ai Free.
@@ -57,6 +57,20 @@ sudo make install
 ```sql
 CREATE EXTENSION pg_ebr;
 ```
+
+### Optional: native dispatch (recommended for write-heavy tables)
+
+Every editioned trigger checks, per row, whether it belongs to the session's edition. The PL/pgSQL implementation of that check costs about 13 to 18 microseconds per row and trigger version. The optional C library `pg_ebr_native` does the same check from an in-memory cache, in about 0.05 microseconds (single-row statements: under 1). Its results are identical: the whole test suite runs with both implementations.
+
+```sh
+cd native && make && sudo make install
+```
+
+```sql
+CALL ebr.set_native_dispatch(true);    -- false switches back to PL/pgSQL
+```
+
+The library uses no hooks. It needs a server where custom C extensions can be installed, so on managed services the PL/pgSQL dispatch remains the fallback.
 
 ## Quick start: an online upgrade
 
@@ -126,7 +140,18 @@ bash scripts/build_and_test.sh 30_triggers     # one test
 
 A result becomes an expected output only after review, through `scripts/accept.sh <test>`. That script refuses any result containing a failure.
 
-Benchmark: `bench/trigger_dispatch.sql`. Editioned trigger dispatch costs about 1 to 2 microseconds per row on top of the trigger itself.
+`build_and_test.sh` runs the suite twice, once with the PL/pgSQL dispatch and once with the C dispatch.
+
+| Benchmark | What it measures |
+|---|---|
+| `bench/trigger_dispatch.sql` | PL/pgSQL dispatch against a plain trigger |
+| `bench/trigger_dispatch_native.sql` | PL/pgSQL against C dispatch; also checks that the expected number of trigger bodies ran per row |
+
+| Edition check, per row and trigger version | PL/pgSQL | C |
+|---|---|---|
+| Bulk insert | 12.8 to 17.5 µs | 0.04 to 0.05 µs |
+| Bulk insert, 5 versions on the table | 81 µs | 0.56 µs |
+| Single-row inserts | 18.4 µs | 0.88 µs |
 
 ## Backup and restore
 
@@ -162,6 +187,7 @@ DROP EXTENSION pg_ebr;
 |---|---|
 | `extension/` | `pg_ebr.control`, `Makefile` (PGXS), `src/*.sql` (assembled into the install script) |
 | `extension/test/` | pg_regress tests (`sql/`, `expected/`), shared test set-up (`reset.sql`), dump / restore scenario (`dump/`) |
+| `native/` | Optional C library `pg_ebr_native` (fast trigger dispatch) |
 | `scripts/` | `build_and_test.sh`, `accept.sh`, `test_dump_restore.sh` |
-| `bench/` | Trigger dispatch benchmark |
+| `bench/` | Trigger dispatch benchmarks |
 | `Design.md` | Design and implementation notes |

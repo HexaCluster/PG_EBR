@@ -9,10 +9,12 @@ CREATE DATABASE ebrbench;
 SET client_min_messages = warning;
 CREATE EXTENSION pg_ebr;
 CREATE SCHEMA app;
-CREATE TABLE app.t_none (id int, v int);
-CREATE TABLE app.t_plain (id int, v int);
+CREATE SCHEMA plain;   -- baselines live in a schema WITHOUT editions (otherwise existing triggers become editioned)
+CREATE TABLE plain.t_none (id int, v int);
+CREATE TABLE plain.t_plain (id int, v int);
 CREATE FUNCTION app.bump() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NEW.v + 1; RETURN NEW; END $$;
-CREATE TRIGGER bump BEFORE INSERT ON app.t_plain FOR EACH ROW EXECUTE FUNCTION app.bump();
+CREATE FUNCTION plain.bump() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NEW.v + 1; RETURN NEW; END $$;
+CREATE TRIGGER bump BEFORE INSERT ON plain.t_plain FOR EACH ROW EXECUTE FUNCTION plain.bump();
 CALL ebr.enable_editions('app');
 CALL ebr.set_edition('ora$base');
 CREATE TABLE t_ed (id int, v int);
@@ -28,8 +30,8 @@ BEGIN
     INSERT INTO bench_result VALUES (p_variant, i, extract(epoch FROM clock_timestamp() - t0) * 1000);
   END LOOP;
 END $$;
-CALL run('a no trigger', 'app.t_none');
-CALL run('b plain trigger', 'app.t_plain');
+CALL run('a no trigger', 'plain.t_none');
+CALL run('b plain trigger', 'plain.t_plain');
 CALL run('c editioned trigger, root edition', 'app.t_ed');
 CALL ebr.create_edition('v2');
 CALL ebr.set_edition('v2');

@@ -15,7 +15,7 @@ PostgreSQL has no editions, and pg_ebr may not change PostgreSQL's source code o
 - functions' `SET` clauses;
 - the catalog functions (`pg_get_viewdef`, `pg_get_functiondef`, `pg_get_triggerdef`).
 
-The extension is SQL and PL/pgSQL only (D-001).
+The extension is SQL and PL/pgSQL (D-001). An optional C library takes over the per-row hot path (D-022, section 7a). Later steps may use *existing* PostgreSQL hooks; nothing changes PostgreSQL core.
 
 Before the design was fixed, two things were established by experiment:
 
@@ -151,7 +151,31 @@ Physical names encode Oracle's firing order (D-015, R-26), because PostgreSQL fi
 
 Native `CREATE [OR REPLACE] TRIGGER` creates the version for the current edition. Drop and enable go through `ebr.drop_trigger` and `ebr.set_trigger_enabled`, because the user does not know the physical name. Existing triggers become root-edition versions when a schema is enabled.
 
-**Cost:** measured with 100,000 inserts, dispatch adds 0.9 microseconds per row in the root edition and 2.1 from a child edition. The PL/pgSQL trigger itself costs 11.9.
+**Cost of the PL/pgSQL check:** measured with 100,000 inserts against a plain trigger (0.48 microseconds per row), it adds 12.5 microseconds per row and version in the root edition and 14.2 from a child edition. That is why section 7a exists.
+
+## 7a. Native dispatch (optional C library)
+
+`native/pg_ebr_native.c` implements the same decision in C. It reads the registry and the edition tree once into a per-backend memory cache.
+
+**Keeping the cache correct**
+- Every statement that changes `ebr.edition`, `ebr.layer`, `ebr.enabled_schema`, `ebr.setting` or `ebr.trigger_version` touches the small table `ebr.registry_gen`, through a statement trigger.
+- PostgreSQL delivers the resulting relcache invalidation to every backend. The library registers for it with `CacheRegisterRelcacheCallback`, an existing extension API.
+- The session's edition is recomputed only when `search_path` or the current user changes.
+- The crossedition context (`ebr.xt_context`) and the apply mode (`ebr.apply_trigger`) are read on every call.
+
+**Switching it on and off**
+- `CALL ebr.set_native_dispatch(true)` replaces the body of `ebr.trigger_fires` with the C function and keeps its OID, so existing trigger versions use it at once.
+- `false` regenerates the PL/pgSQL version from the reference `ebr._trigger_fires_sql`.
+- The choice is stored in `ebr.setting` and re-applied by `ebr.after_restore()`.
+
+**Verification**
+- The full test suite runs with both implementations, with identical expected output.
+- A dedicated test checks that one session's cache follows changes made by another session.
+- On the benchmark the check costs 0.04 to 0.05 microseconds per row and version on bulk inserts, and 0.88 on single-row statements (PL/pgSQL: 12.8 to 18.4).
+
+**Next steps on this track** (existing hooks only):
+- `ProcessUtility_hook`: native `DROP TRIGGER` / `ALTER TRIGGER` by logical name, and implicit actualization on `ALTER` / `GRANT` (L-07).
+- `post_parse_analyze_hook`: resolve schema-qualified references per edition (L-01).
 
 ## 8. Crossedition triggers and editioning views
 
@@ -263,6 +287,7 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | D-018 | Crossedition functions pinned with `SET search_path` and `SET ebr.xt_context`, re-pinned after replace |
 | D-019 | Dump and restore through configuration tables, `regclass` columns and `ebr.after_restore()` |
 | D-020 | Redefining a trigger function creates a trigger version in that edition |
+| D-022 | Optional C library for the per-row dispatch; PL/pgSQL stays the reference and fallback; later steps may use existing hooks |
 
 ## 12. Limitations
 
