@@ -5,7 +5,7 @@
 pg_ebr lets several versions of an application's database code (views, functions, procedures, types and triggers) live side by side in one database. Each session chooses its *edition*. Tables stay shared, and crossedition triggers keep old and new column layouts in step while both application versions run. This is the Oracle technique for online application upgrades, and pg_ebr brings it to PostgreSQL:
 
 - no changes to PostgreSQL source code and no new hooks;
-- SQL and PL/pgSQL only (no C);
+- SQL and PL/pgSQL, with an optional C library for the per-row hot path;
 - standard `CREATE EXTENSION pg_ebr`.
 
 > **Status:** version 0.1.0, experimental. Built and tested on PostgreSQL 18.6. The Oracle reference behaviour was verified on Oracle Database 23ai Free.
@@ -57,6 +57,37 @@ sudo make install
 ```sql
 CREATE EXTENSION pg_ebr;
 ```
+
+### Optional: native dispatch (recommended for write-heavy tables)
+
+Every editioned trigger checks, per row, whether it belongs to the session's edition. The PL/pgSQL implementation of that check costs about 13 to 18 microseconds per row and trigger version. The optional C library `pg_ebr_native` does the same check from an in-memory cache, in about 0.05 microseconds (single-row statements: under 1). Its results are identical: the whole test suite runs with both implementations.
+
+```sh
+cd native && make && sudo make install
+```
+
+```sql
+CALL ebr.set_native_dispatch(true);    -- false switches back to PL/pgSQL
+```
+
+It needs a server where custom C extensions can be installed, so on managed services the PL/pgSQL dispatch remains the fallback.
+
+### Optional: native DDL and qualified names (hooks)
+
+The same library carries two hooks that PostgreSQL already provides (ProcessUtility and post_parse_analyze). They are switched on per database or role:
+
+```sql
+ALTER DATABASE mydb SET session_preload_libraries = 'pg_ebr_native';
+ALTER DATABASE mydb SET ebr.native_hooks = on;
+```
+
+With the hooks on:
+
+- `DROP TRIGGER t ON tab` and `ALTER TABLE tab ENABLE / DISABLE TRIGGER t` work with the trigger's own name, for the session's edition.
+- `ALTER FUNCTION`, `ALTER VIEW`, `COMMENT ON`, `OWNER TO` and `GRANT` / `REVOKE` on an object inherited from a parent edition first give the current edition its own copy, as Oracle does. Without the hooks, `ALTER` and `COMMENT` are refused with a hint.
+- Schema-qualified references (`app.get_phone()`, `app.employees`, `CALL app.add_employee(...)`) resolve to the session's edition, as in Oracle. Without the hooks they always mean the root edition's version.
+
+All decisions stay in pg_ebr's SQL. The hooks only route statements to it.
 
 ## Quick start: an online upgrade
 
@@ -122,11 +153,25 @@ bash scripts/build_and_test.sh 30_triggers     # one test
 | `40`, `41` | Editioning views, crossedition triggers |
 | `50` | The full Oracle upgrade scenario, replayed with concurrent sessions |
 | `60`, `61` | Lint, uninstall |
+| `62` | C dispatch, including cache invalidation across sessions |
+| `63` | Editioned DDL by an ordinary (non-superuser) schema owner; no tampering by other roles |
+| `64`, `65` | Hooks: native trigger DDL, implicit actualization, schema-qualified names |
 | `scripts/test_dump_restore.sh` | `pg_dump` then `pg_restore` into a new database; the restored database must behave identically |
 
 A result becomes an expected output only after review, through `scripts/accept.sh <test>`. That script refuses any result containing a failure.
 
-Benchmark: `bench/trigger_dispatch.sql`. Editioned trigger dispatch costs about 1 to 2 microseconds per row on top of the trigger itself.
+`build_and_test.sh` runs the suite three times: with the PL/pgSQL dispatch, with the C dispatch, and with the C dispatch plus the hooks on in every session.
+
+| Benchmark | What it measures |
+|---|---|
+| `bench/trigger_dispatch.sql` | PL/pgSQL dispatch against a plain trigger |
+| `bench/trigger_dispatch_native.sql` | PL/pgSQL against C dispatch; also checks that the expected number of trigger bodies ran per row |
+
+| Edition check, per row and trigger version | PL/pgSQL | C |
+|---|---|---|
+| Bulk insert | 12.8 to 17.5 µs | 0.04 to 0.05 µs |
+| Bulk insert, 5 versions on the table | 81 µs | 0.56 µs |
+| Single-row inserts | 18.4 µs | 0.88 µs |
 
 ## Backup and restore
 
@@ -146,10 +191,11 @@ DROP EXTENSION pg_ebr;
 
 ## Known limitations
 
-- Schema-qualified references to editioned objects are not edition-aware (no name lookup hook).
+- Without the hooks, schema-qualified references to editioned objects always mean the root edition's version. With the hooks, functions, procedures and views follow the edition; types and casts do not yet.
+- Security: pg_ebr passes trigger context through custom settings that any session can set, so a user allowed to run DML could suppress editioned triggers. Do not rely on editioned triggers to enforce security against such users until this context moves into the C library.
 - Row-level triggers on editioning views are not supported (PostgreSQL does not allow them on views). Statement-level triggers are.
 - No `FOLLOWS` / `PRECEDES` trigger clauses, and no per-object `NONEDITIONABLE`.
-- `ALTER`, `COMMENT` and `GRANT` on an inherited object are refused with a hint, instead of copying the object into the edition automatically. Use `CALL ebr.actualize(...)` first.
+- Without the hooks, `ALTER` and `COMMENT` on an inherited object are refused with a hint (use `CALL ebr.actualize(...)` first), and `GRANT` on an inherited object changes the parent's version.
 - Dropping a column that old-edition views still use needs `CASCADE`. Retire the old edition first.
 - No packages, synonyms or libraries (PostgreSQL has no such objects).
 - Managed PostgreSQL services: installing needs a way to load an SQL-only extension (for example pg_tle) and a role allowed to create event triggers. Not yet tested.
@@ -162,6 +208,7 @@ DROP EXTENSION pg_ebr;
 |---|---|
 | `extension/` | `pg_ebr.control`, `Makefile` (PGXS), `src/*.sql` (assembled into the install script) |
 | `extension/test/` | pg_regress tests (`sql/`, `expected/`), shared test set-up (`reset.sql`), dump / restore scenario (`dump/`) |
+| `native/` | Optional C library `pg_ebr_native` (fast trigger dispatch, hooks) |
 | `scripts/` | `build_and_test.sh`, `accept.sh`, `test_dump_restore.sh` |
-| `bench/` | Trigger dispatch benchmark |
+| `bench/` | Trigger dispatch benchmarks |
 | `Design.md` | Design and implementation notes |

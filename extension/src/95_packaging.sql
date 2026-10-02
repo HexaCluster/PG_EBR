@@ -40,9 +40,73 @@ BEGIN
     END LOOP;
     PERFORM ebr._apply_use_grants();
     PERFORM ebr._refresh_defaults();
+    IF EXISTS (SELECT 1 FROM ebr.setting WHERE name = 'native_dispatch' AND value = 'on') THEN
+        CALL ebr.set_native_dispatch(true);   -- function definitions of an extension are not dumped
+    END IF;
     RAISE NOTICE 'pg_ebr: registry re-linked: % editions, % schemas, % trigger versions, % markers, % editioning views',
         (SELECT count(*) FROM ebr.edition), (SELECT count(*) FROM ebr.enabled_schema),
         (SELECT count(*) FROM ebr.trigger_version), (SELECT count(*) FROM ebr.nonexistent),
         (SELECT count(*) FROM ebr.editioning_view);
 END $$;
 REVOKE EXECUTE ON PROCEDURE ebr.after_restore() FROM PUBLIC;
+
+-- ---------------------------------------------------------------------------------------------
+-- Native dispatch (optional C library pg_ebr_native, D-022)
+-- ---------------------------------------------------------------------------------------------
+
+-- Every change to the tables the dispatch decision depends on touches ebr.registry_gen. The
+-- resulting relcache invalidation reaches every backend, and the C cache reloads.
+CREATE TABLE ebr.registry_gen (unused integer);
+
+CREATE FUNCTION ebr._registry_changed() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_prev text := current_setting('ebr.internal', true);
+BEGIN
+    PERFORM set_config('ebr.internal', 'on', true);
+    ALTER TABLE ebr.registry_gen SET (fillfactor = 100);
+    PERFORM set_config('ebr.internal', coalesce(v_prev, 'off'), true);
+    RETURN NULL;
+END $$;
+
+CREATE TRIGGER registry_changed AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON ebr.edition
+    FOR EACH STATEMENT EXECUTE FUNCTION ebr._registry_changed();
+CREATE TRIGGER registry_changed AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON ebr.layer
+    FOR EACH STATEMENT EXECUTE FUNCTION ebr._registry_changed();
+CREATE TRIGGER registry_changed AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON ebr.enabled_schema
+    FOR EACH STATEMENT EXECUTE FUNCTION ebr._registry_changed();
+CREATE TRIGGER registry_changed AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON ebr.setting
+    FOR EACH STATEMENT EXECUTE FUNCTION ebr._registry_changed();
+CREATE TRIGGER registry_changed AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON ebr.trigger_version
+    FOR EACH STATEMENT EXECUTE FUNCTION ebr._registry_changed();
+
+-- Is ebr.trigger_fires the C implementation?
+CREATE FUNCTION ebr.native_dispatch() RETURNS boolean
+LANGUAGE sql STABLE AS $$
+    SELECT l.lanname = 'c' FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
+    WHERE p.oid = 'ebr.trigger_fires(integer)'::regprocedure
+$$;
+
+-- Switch ebr.trigger_fires between the PL/pgSQL reference and the C library. The function keeps
+-- its OID, so existing trigger versions use the new implementation at once.
+CREATE PROCEDURE ebr.set_native_dispatch(p_on boolean)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE v_prev text := current_setting('ebr.internal', true);
+BEGIN
+    PERFORM set_config('ebr.internal', 'on', true);
+    IF p_on THEN
+        BEGIN
+            CREATE OR REPLACE FUNCTION ebr.trigger_fires(p_version integer) RETURNS boolean
+            LANGUAGE c STABLE STRICT AS '$libdir/pg_ebr_native', 'ebr_trigger_fires';
+        EXCEPTION WHEN undefined_file THEN
+            PERFORM ebr._raise('58P01', 'the C library pg_ebr_native is not installed', NULL,
+                'Build and install native/ (make && make install), or keep the PL/pgSQL dispatch.');
+        END;
+        INSERT INTO ebr.setting VALUES ('native_dispatch', 'on') ON CONFLICT (name) DO UPDATE SET value = 'on';
+    ELSE
+        EXECUTE replace(pg_get_functiondef('ebr._trigger_fires_sql(integer)'::regprocedure),
+                        'ebr._trigger_fires_sql(', 'ebr.trigger_fires(');
+        DELETE FROM ebr.setting WHERE name = 'native_dispatch';
+    END IF;
+    PERFORM set_config('ebr.internal', coalesce(v_prev, 'off'), true);
+END $$;
+REVOKE EXECUTE ON PROCEDURE ebr.set_native_dispatch(boolean) FROM PUBLIC;

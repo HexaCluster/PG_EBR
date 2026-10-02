@@ -1,4 +1,7 @@
 # build output
+*.o
+*.so
+*.bc
 extension/sql/
 extension/test/out/
 extension/results/

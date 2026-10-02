@@ -45,7 +45,10 @@ CREATE FUNCTION ebr._session_chain() RETURNS text[]
 LANGUAGE sql STABLE AS $$ SELECT ebr._chain(ebr.current_edition()) $$;
 
 -- Does trigger version p_version fire for the current statement? (R-19, R-25, R-28, R-29)
-CREATE FUNCTION ebr.trigger_fires(p_version integer) RETURNS boolean
+-- This PL/pgSQL function is the reference implementation. ebr.trigger_fires, the function the
+-- triggers call, is generated from it below; ebr.set_native_dispatch(true) swaps it for the C
+-- implementation in native/pg_ebr_native.c (same decision, cached).
+CREATE FUNCTION ebr._trigger_fires_sql(p_version integer) RETURNS boolean
 LANGUAGE plpgsql STABLE AS $$
 DECLARE
     v ebr.trigger_version;
@@ -88,6 +91,12 @@ BEGIN
     WHERE t.table_oid = v.table_oid AND t.trigger_name = v.trigger_name AND t.kind = 'regular'
     ORDER BY c.i LIMIT 1;
     RETURN v_nearest = p_version;
+END $$;
+
+DO $$
+BEGIN
+    EXECUTE replace(pg_get_functiondef('ebr._trigger_fires_sql(integer)'::regprocedure),
+                    'ebr._trigger_fires_sql(', 'ebr.trigger_fires(');
 END $$;
 
 -- Turn the definition of physical trigger p_trigger into the definition of version p_version:
@@ -137,10 +146,19 @@ BEGIN
 END $$;
 
 -- Crossedition trigger bodies run in the trigger's edition (R-27) and mark their DML (R-28).
+-- Runs with the extension owner's rights: placeholder settings such as ebr.xt_context may only be
+-- attached to a function by a superuser. It is safe to call by anyone: it only pins a function
+-- to the edition and kind that a registered crossedition trigger version (written by the table's
+-- owner, see 96_security.sql) already records for it.
 CREATE FUNCTION ebr._pin_crossedition_function(p_function oid, p_edition text, p_kind text, p_schema name) RETURNS void
-LANGUAGE plpgsql AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE v_prev text := current_setting('ebr.internal', true);
 BEGIN
+    IF NOT EXISTS (SELECT 1 FROM ebr.trigger_version tv JOIN pg_trigger tg ON tg.oid = tv.trigger_oid
+                   WHERE tg.tgfoid = p_function AND tv.kind = p_kind AND tv.edition_name = p_edition
+                     AND tv.schema_name = p_schema AND NOT tv.nonexistent) THEN
+        PERFORM ebr._raise('42501', 'no crossedition trigger version uses this function with this edition and kind');
+    END IF;
     PERFORM ebr._internal(true);
     EXECUTE format('ALTER FUNCTION %s SET search_path TO %s', p_function::regprocedure,
                    ebr._build_path(p_edition, p_schema, ebr._path_tail()));
@@ -321,9 +339,8 @@ BEGIN
     END IF;
 END $$;
 
--- ALTER TRIGGER name ENABLE | DISABLE, for the version the current edition sees. Oracle
--- actualizes an inherited trigger here (R-12); pg_ebr requires the version to be actual in the
--- current edition (see the limitations page).
+-- ALTER TRIGGER name ENABLE | DISABLE, for the version the current edition sees. An inherited
+-- version is actualized first, as Oracle does (R-12).
 CREATE PROCEDURE ebr.set_trigger_enabled(p_trigger name, p_table regclass, p_enabled boolean)
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -339,8 +356,10 @@ BEGIN
         PERFORM ebr._raise('42704', format('trigger "%s" for table "%s" does not exist in edition %s', p_trigger, p_table, v_cur), 'ORA-04080');
     END IF;
     IF v.edition_name <> v_cur THEN
-        PERFORM ebr._raise('55000', format('trigger %s is inherited from edition %s', p_trigger, v.edition_name), NULL,
-            'Redefine it in this edition first (CREATE OR REPLACE TRIGGER).');
+        -- Oracle R-12 / E06 6.5: enabling or disabling an inherited trigger actualizes it
+        PERFORM ebr._rebind_trigger(v.version_id, v_cur, v.edition_name);
+        SELECT t.* INTO v FROM ebr.trigger_version t
+        WHERE t.table_oid = p_table AND t.trigger_name = p_trigger AND t.edition_name = v_cur;
     END IF;
     PERFORM ebr._internal(true);
     EXECUTE format('ALTER TABLE %s %s TRIGGER %I', p_table, CASE WHEN p_enabled THEN 'ENABLE' ELSE 'DISABLE' END, v.physical_name);
