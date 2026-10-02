@@ -88,6 +88,10 @@ qrun(QMode mode, const char *sql, int nargs, va_list ap)
 	void	   *result = NULL;
 	int			rc;
 
+	if (sql == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("query string argument of EXECUTE is null")));
 	for (int i = 0; i < nargs; i++)
 	{
 		const char *a = va_arg(ap, const char *);
