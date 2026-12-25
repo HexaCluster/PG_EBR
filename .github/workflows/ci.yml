@@ -34,7 +34,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: [18]
+        pg: [18, 19]
     steps:
       - uses: actions/checkout@v4
 

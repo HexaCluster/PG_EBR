@@ -64,7 +64,7 @@ SELECT ebr_test.eq(ebr_test.fired(3), 'T1 base row 3', 'cache follows an edition
 (1 row)
 
 -- another session caches, then this session changes the registry
-SELECT dblink_connect('other', 'dbname=' || current_database() || ' user=postgres');
+SELECT dblink_connect('other', 'dbname=' || current_database() || ' port=' || current_setting('port') || ' user=postgres');
  dblink_connect 
 ----------------
  OK

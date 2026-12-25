@@ -8,7 +8,7 @@ pg_ebr lets several versions of an application's database code (views, functions
 - a C library (`pg_ebr.so`) that holds all of the logic: the per-row hot path, the hooks, and every function and procedure of the editioning logic (the SQL install script only creates tables, views, policies and the C declarations);
 - standard `CREATE EXTENSION pg_ebr`.
 
-> **Status:** version 0.1.0, experimental. Built and tested on PostgreSQL 18.6. The Oracle reference behaviour was verified on Oracle Database 23ai Free.
+> **Status:** version 0.1.0, experimental. Built and tested on PostgreSQL 18 and 19 (18.7 and 19.0). The Oracle reference behaviour was verified on Oracle Database 23ai Free.
 
 ## Why
 
@@ -44,7 +44,7 @@ See [Design.md](Design.md) for the full design.
 
 ## Requirements
 
-- PostgreSQL 18 (developed and tested on 18.6). No version-specific features beyond PostgreSQL 14 are used intentionally, but older versions are not tested yet.
+- PostgreSQL 18 or 19 (developed on 18, tested on 18.7 and 19.0). No version-specific features beyond PostgreSQL 14 are used intentionally, but older versions are not tested yet.
 - Superuser to install, because event triggers can only be created by a superuser.
 - A server where custom C extensions can be installed. Managed services (RDS, Cloud SQL, Azure) do not allow this today, so pg_ebr is for self-managed PostgreSQL.
 - Development and tests: `pg_config` and the server development headers (PGXS), and the `dblink` contrib extension for the concurrency test.
@@ -138,7 +138,7 @@ bash scripts/build_and_test.sh                 # build, install, full suite, dum
 bash scripts/build_and_test.sh 30_triggers     # one test
 ```
 
-**Continuous integration.** `.github/workflows/ci.yml` runs on every pull request and every push to `main`. It installs PostgreSQL 18, then runs the same `scripts/build_and_test.sh`: build, install, the full suite and the dump / restore test. A failing test fails the check. A second check, "Pull request targets main", fails for a pull request whose base is another branch, because merging it would not reach `main`.
+**Continuous integration.** `.github/workflows/ci.yml` runs on every pull request and every push to `main`. For PostgreSQL 18 and for PostgreSQL 19 it installs that version, then runs the same `scripts/build_and_test.sh`: build, install, the full suite and the dump / restore test. A failing test fails the check. A second check, "Pull request targets main", fails for a pull request whose base is another branch, because merging it would not reach `main`.
 
 | Test | Covers |
 |---|---|

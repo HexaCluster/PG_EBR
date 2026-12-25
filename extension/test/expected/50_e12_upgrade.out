@@ -222,7 +222,7 @@ CALL add_employee(300, 'Olga', 'Oldapp', '011.91.80.12345678');
 CALL
 CALL add_employee(301, 'Omar', 'Oldapp', '515.555.0100');
 CALL
-SELECT dblink_connect('writer', 'dbname=' || current_database() || ' user=postgres');
+SELECT dblink_connect('writer', 'dbname=' || current_database() || ' port=' || current_setting('port') || ' user=postgres');
  dblink_connect 
 ----------------
  OK
@@ -330,7 +330,7 @@ SELECT ebr.default_edition();
  post_upgrade
 (1 row)
 
-SELECT dblink_connect('fresh', 'dbname=' || current_database() || ' user=postgres');
+SELECT dblink_connect('fresh', 'dbname=' || current_database() || ' port=' || current_setting('port') || ' user=postgres');
  dblink_connect 
 ----------------
  OK
