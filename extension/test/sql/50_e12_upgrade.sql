@@ -86,7 +86,7 @@ CALL ebr.set_edition('ora$base');
 BEGIN;
 CALL add_employee(300, 'Olga', 'Oldapp', '011.91.80.12345678');
 CALL add_employee(301, 'Omar', 'Oldapp', '515.555.0100');
-SELECT dblink_connect('writer', 'dbname=' || current_database() || ' user=postgres');
+SELECT dblink_connect('writer', 'dbname=' || current_database() || ' port=' || current_setting('port') || ' user=postgres');
 SELECT dblink_exec('writer', $$CALL ebr.set_edition('post_upgrade')$$);
 SELECT * FROM dblink('writer', $$SELECT ebr.sys_context('USERENV', 'SESSION_EDITION_NAME')$$) AS s(second_session_edition text);
 SELECT dblink_exec('writer', $$CALL add_employee(400, 'Newton', 'Isaac', '+44', '1632.960000')$$);
@@ -115,7 +115,7 @@ SELECT ebr_test.eq(ebr_test.dir(), '100 Steven King +33 1.23456789 | 101 Neena K
 \echo === STEP 11: switch the database default edition; new sessions start in POST_UPGRADE
 CALL ebr.set_default_edition('post_upgrade');
 SELECT ebr.default_edition();
-SELECT dblink_connect('fresh', 'dbname=' || current_database() || ' user=postgres');
+SELECT dblink_connect('fresh', 'dbname=' || current_database() || ' port=' || current_setting('port') || ' user=postgres');
 SELECT ebr_test.eq((SELECT * FROM dblink('fresh', $$SELECT ebr.sys_context('USERENV', 'CURRENT_EDITION_NAME')$$) AS s(e text)), 'POST_UPGRADE', 'step 11 a new session starts in POST_UPGRADE');
 SELECT ebr_test.eq((SELECT * FROM dblink('fresh', $$SELECT phone_of(146)$$) AS s(p text)), '+44 1344.467268', 'step 11 phone_of(146) in the new session');
 SELECT dblink_disconnect('fresh');

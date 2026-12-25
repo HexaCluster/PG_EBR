@@ -1528,8 +1528,15 @@ resolve_walker(Node *node, void *context)
 	return expression_tree_walker(node, resolve_walker, context);
 }
 
+/* PostgreSQL 19 made the JumbleState argument of post_parse_analyze_hook const */
+#if PG_VERSION_NUM >= 190000
+#define EBR_JUMBLE_CONST const
+#else
+#define EBR_JUMBLE_CONST
+#endif
+
 static void
-ebr_post_parse_analyze(ParseState *pstate, Query *query, JumbleState *jstate)
+ebr_post_parse_analyze(ParseState *pstate, Query *query, EBR_JUMBLE_CONST JumbleState *jstate)
 {
 	bool		pushed = false;
 

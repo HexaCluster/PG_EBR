@@ -20,7 +20,7 @@ CREATE OR REPLACE VIEW v AS SELECT 'v v2'::text AS x;
 EXECUTE q;
 SELECT ebr_test.eq(caller(), 'f v2 / v v2', 'cached PL/pgSQL plans follow the new versions');
 -- another session with a cached plan
-SELECT dblink_connect('other', 'dbname=' || current_database() || ' user=postgres');
+SELECT dblink_connect('other', 'dbname=' || current_database() || ' port=' || current_setting('port') || ' user=postgres');
 SELECT dblink_exec('other', $$CALL ebr.set_edition('v2')$$);
 SELECT * FROM dblink('other', $$SELECT caller()$$) AS r(x text);
 CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'f v2 again' $$;

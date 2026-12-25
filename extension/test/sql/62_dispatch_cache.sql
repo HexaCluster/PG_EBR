@@ -25,7 +25,7 @@ CALL ebr.set_edition('ora$base');
 INSERT INTO t VALUES (3);
 SELECT ebr_test.eq(ebr_test.fired(3), 'T1 base row 3', 'cache follows an edition switch');
 -- another session caches, then this session changes the registry
-SELECT dblink_connect('other', 'dbname=' || current_database() || ' user=postgres');
+SELECT dblink_connect('other', 'dbname=' || current_database() || ' port=' || current_setting('port') || ' user=postgres');
 SELECT dblink_exec('other', $$CALL ebr.set_edition('v2')$$);
 SELECT dblink_exec('other', $$INSERT INTO t VALUES (4)$$);
 SELECT ebr_test.eq(ebr_test.fired(4), 'T1 v2 row 4', 'other session fires the v2 version');
