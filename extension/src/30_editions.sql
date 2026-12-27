@@ -3,7 +3,12 @@
 -- search_path; EXECUTE on them is revoked from PUBLIC so granting EXECUTE plays the role of
 -- Oracle's CREATE / DROP ANY EDITION.
 
--- Current edition: derived from search_path every time (D-003).
+-- Authorization predicate shared by session and registry checks.
+CREATE FUNCTION ebr._can_use_edition(p_edition text) RETURNS boolean
+LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_can_use_edition_sql';
+
+-- Current edition: derived from search_path every time (D-003), but only for an edition
+-- that the caller is authorized to use.
 CREATE FUNCTION ebr.current_edition() RETURNS text
 LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_current_edition_sql';
 
@@ -60,10 +65,11 @@ CREATE FUNCTION ebr._edition_has_objects(p_edition text) RETURNS boolean
 LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_edition_has_objects_sql';
 
 -- DROP EDITION name [CASCADE]. On the effective root this retires the edition (ED-10).
--- The public procedure runs as the caller so it can see the caller's search_path (a SET clause
--- would hide it); the work is done by the SECURITY DEFINER _drop_edition.
+-- The public procedure is the authorization boundary.  It runs as the extension owner, uses the
+-- caller's search_path only for the in-use check, then switches to a fixed safe path and restores
+-- it.  It calls C directly so EXECUTE on the hidden helper is not required.
 CREATE PROCEDURE ebr.drop_edition(p_edition text, cascade boolean DEFAULT false)
-LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_drop_edition';
+LANGUAGE c SECURITY DEFINER AS 'MODULE_PATHNAME', 'ebr_drop_edition';
 
 CREATE PROCEDURE ebr._drop_edition(p_edition text, p_cascade boolean)
 LANGUAGE c SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'ebr_drop_edition_impl';

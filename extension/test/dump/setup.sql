@@ -38,7 +38,7 @@ CREATE FUNCTION ev_up() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.local :
 CREATE TRIGGER emp_up BEFORE INSERT ON emp FOR EACH ROW EXECUTE FUNCTION ev_up();   -- on the v2 editioning view
 CREATE OR REPLACE FUNCTION audit_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log_ VALUES ('audit v2 ' || NEW.id); RETURN NEW; END $$;
 CALL ebr.set_editioning_view_read_only('emp', false);
-CREATE ROLE regress_ebr_dumpapp;
+-- The role is created and cleaned up by scripts/test_dump_restore.sh.
 CALL ebr.grant_use('v2', 'regress_ebr_dumpapp');
 CALL ebr.create_edition('v3');
 CALL ebr.set_default_edition('v2');

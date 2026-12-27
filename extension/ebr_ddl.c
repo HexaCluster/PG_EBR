@@ -29,6 +29,7 @@
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 #include "utils/tuplestore.h"
+#include "utils/rel.h"
 
 #include "ebr_common.h"
 
@@ -109,13 +110,13 @@ marker_drop_sql(char **m)
 
 #define LAYER_SNAPSHOT_SQL \
 	"WITH ln AS (" \
-	"  SELECT n.oid FROM ebr.layer l JOIN pg_namespace n ON n.nspname = l.layer_schema" \
+	"  SELECT n.oid FROM ebr.layer l JOIN pg_catalog.pg_namespace n ON n.nspname = l.layer_schema" \
 	"  WHERE l.layer_schema <> l.schema_name)" \
 	" SELECT ',' || coalesce(string_agg(k, ','), '') || ','" \
 	" FROM (" \
-	"  SELECT 'p' || p.oid || '@' || p.pronamespace AS k FROM pg_proc p WHERE p.pronamespace IN (SELECT oid FROM ln)" \
-	"  UNION ALL SELECT 'c' || c.oid || '@' || c.relnamespace FROM pg_class c WHERE c.relnamespace IN (SELECT oid FROM ln)" \
-	"  UNION ALL SELECT 't' || t.oid || '@' || t.typnamespace FROM pg_type t WHERE t.typnamespace IN (SELECT oid FROM ln)" \
+	"  SELECT 'p' || p.oid || '@' || p.pronamespace AS k FROM pg_catalog.pg_proc p WHERE p.pronamespace IN (SELECT oid FROM ln)" \
+	"  UNION ALL SELECT 'c' || c.oid || '@' || c.relnamespace FROM pg_catalog.pg_class c WHERE c.relnamespace IN (SELECT oid FROM ln)" \
+	"  UNION ALL SELECT 't' || t.oid || '@' || t.typnamespace FROM pg_catalog.pg_type t WHERE t.typnamespace IN (SELECT oid FROM ln)" \
 	" ) s"
 
 /* Snapshot of the objects in all child layers, as ",<class><oid>@<nspoid>," entries. */
@@ -141,6 +142,29 @@ ebr_class_letter(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(class_letter(PG_GETARG_OID(0))));
 }
 
+/* Remember which registry rows were genuine markers before a DROP removes
+ * their comments and catalog entries.  The sql_drop fallback cannot read a
+ * comment afterwards, so this snapshot is the missing proof of authenticity. */
+static void
+snapshot_drop_markers(void)
+{
+	StringInfoData ids;
+	ListCell   *lc;
+
+	initStringInfo(&ids);
+	foreach(lc, ebr_qrows("SELECT object_class, objid::text FROM ebr.nonexistent WHERE objid IS NOT NULL", 0))
+	{
+		char	  **r = (char **) lfirst(lc);
+		Oid			classid = strcmp(r[0], "proc") == 0 ? ProcedureRelationId :
+			strcmp(r[0], "rel") == 0 ? RelationRelationId : TypeRelationId;
+		Oid			objid = stroid(r[1]);
+
+		if (OidIsValid(objid) && ebr_is_marker(classid, objid))
+			appendStringInfo(&ids, "%s,", r[1]);
+	}
+	ebr_set_local("ebr._drop_markers", ids.data);
+}
+
 /*
  * ddl_command_start: remember the layer snapshot and, for CREATE, lift the current edition's
  * markers whose name appears in the statement (D-008); the ones the statement does not re-create
@@ -163,6 +187,7 @@ ebr_on_ddl_start(PG_FUNCTION_ARGS)
 		PG_RETURN_NULL();
 	ebr_set_local("ebr._snapshot", S(ebr_qtext(LAYER_SNAPSHOT_SQL, 0)));
 	ebr_set_local("ebr._lifted", "");
+	snapshot_drop_markers();
 	tag = GetCommandTagName(trigdata->tag);
 	if (strncmp(tag, "CREATE ", 7) != 0)
 		PG_RETURN_NULL();
@@ -189,13 +214,14 @@ ebr_on_ddl_start(PG_FUNCTION_ARGS)
 static void
 restore_lifted(void)
 {
-	const char *ids = GetConfigOption("ebr._lifted", true, false);
+	const char *ids = ebr_private_get("ebr._lifted");
 	char	   *list;
 	ListCell   *lc;
 
 	if (ids == NULL || ids[0] == '\0')
 		return;
 	list = pstrdup(ids);
+	ebr_registry_write_on();
 	ebr_set_local("ebr._lifted", "");
 	foreach(lc, ebr_qrows("SELECT " MARKER_COLS " FROM ebr.nonexistent"
 						  " WHERE marker_id::text = ANY (string_to_array(rtrim($1, ','), ','))", 1, list))
@@ -207,6 +233,7 @@ restore_lifted(void)
 		else
 			ebr_create_marker(m[5]);
 	}
+	ebr_registry_write_off();
 }
 
 PG_FUNCTION_INFO_V1(ebr_restore_lifted);
@@ -283,9 +310,9 @@ ebr_on_ddl_end(PG_FUNCTION_ARGS)
 	if (pipeline_off())
 		PG_RETURN_NULL();
 	cur = ebr_current_edition();
-	s = GetConfigOption("ebr._snapshot", true, false);
+	s = ebr_private_get("ebr._snapshot");
 	snap = pstrdup(s ? s : ",");
-	foreach(lc, ebr_qrows("SELECT classid::text, objid::text, command_tag, object_identity FROM pg_event_trigger_ddl_commands()"
+	foreach(lc, ebr_qrows("SELECT classid::text, objid::text, command_tag, object_identity FROM pg_catalog.pg_event_trigger_ddl_commands()"
 						  " WHERE NOT in_extension AND objid IS NOT NULL AND objid <> 0", 0))
 	{
 		char	  **r = (char **) lfirst(lc);
@@ -329,7 +356,7 @@ ebr_on_ddl_end(PG_FUNCTION_ARGS)
 					  "cannot move %s out of its edition layer", S(ident));
 		if (schema == NULL)
 		{
-			const char *ev = GetConfigOption("ebr.editioning_view", true, false);
+			const char *ev = ebr_private_get("ebr.editioning_view");
 
 			if (streq(kind, "view") && ev != NULL && strcmp(ev, "on") == 0)
 				ebr_raise("42P17", "ORA-42314", NULL, "editioning view %s: schema is not enabled for editions", S(ident));
@@ -366,7 +393,7 @@ ebr_on_ddl_end(PG_FUNCTION_ARGS)
 			/* non-editioned object in a child layer: move it to the base schema (D-007) */
 			if (streq(kind, "index") ||
 				(streq(kind, "sequence") &&
-				 ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_depend WHERE classid = 'pg_class'::regclass AND objid = $1::oid"
+				 ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_depend WHERE classid = 'pg_class'::regclass AND objid = $1::oid"
 						   " AND refclassid = 'pg_class'::regclass AND deptype IN ('a', 'i'))", 1, r[1])))
 				continue;		/* moves with its table */
 			else if (kind_in(kind, MOVABLE))
@@ -394,24 +421,32 @@ ebr_on_sql_drop(PG_FUNCTION_ARGS)
 		elog(ERROR, "ebr._on_sql_drop: not called as an event trigger");
 	if (pipeline_off())
 		PG_RETURN_NULL();
-	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_event_trigger_dropped_objects() WHERE object_type = 'extension' AND object_name = 'pg_ebr')", 0))
+	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_event_trigger_dropped_objects() WHERE object_type = 'extension' AND object_name = 'pg_ebr')", 0))
 		PG_RETURN_NULL();
+	ebr_registry_write_on();
 	cur = ebr_current_edition();
+	/* A row trigger wrapper cannot survive unregistration of its view.  Drop
+	 * those physical triggers before removing any registry rows they need. */
+	foreach(lc, ebr_qlist("SELECT ev.view_oid::oid::text FROM ebr.editioning_view ev"
+						  " JOIN pg_catalog.pg_event_trigger_dropped_objects() d"
+						  " ON d.objid = ev.view_oid AND d.classid = 'pg_class'::regclass"
+						  " WHERE d.object_type = 'view'", 0))
+		ebr_drop_ev_triggers_for_view(stroid((char *) lfirst(lc)));
 	/* cascaded drops of tables and trigger versions only clean the trigger registry */
-	ebr_qexec("DELETE FROM ebr.trigger_version tv USING pg_event_trigger_dropped_objects() d"
+	ebr_qexec("DELETE FROM ebr.trigger_version tv USING pg_catalog.pg_event_trigger_dropped_objects() d"
 			  " WHERE (d.object_type = 'table' AND tv.table_oid = d.objid)"
 			  "    OR (d.object_type = 'trigger' AND NOT d.original AND tv.trigger_oid = d.objid)", 0);
 	/* views and markers removed by a cascade (for example ALTER TABLE ... DROP COLUMN ... CASCADE) */
-	ebr_qexec("DELETE FROM ebr.editioning_view ev USING pg_event_trigger_dropped_objects() d"
+	ebr_qexec("DELETE FROM ebr.editioning_view ev USING pg_catalog.pg_event_trigger_dropped_objects() d"
 			  " WHERE d.object_type = 'view' AND ev.view_oid = d.objid", 0);
-	ebr_qexec("DELETE FROM ebr.nonexistent m USING pg_event_trigger_dropped_objects() d"
+	ebr_qexec("DELETE FROM ebr.nonexistent m USING pg_catalog.pg_event_trigger_dropped_objects() d"
 			  " WHERE NOT d.original AND m.objid = d.objid AND ebr._class_oid(m.object_class) = d.classid", 0);
 	foreach(lc, ebr_qrows("SELECT classid::text, objid::text, object_type, schema_name, object_identity,"
 						  " coalesce(object_name, address_names[array_length(address_names, 1)]),"
 						  " CASE WHEN classid = 'pg_proc'::regclass"
-						  "      THEN coalesce(array_to_string(ARRAY(SELECT format_type(x::regtype, NULL) FROM unnest(address_args) x), ', '), '')"
+						  "      THEN coalesce(array_to_string(ARRAY(SELECT ebr._format_type(x::regtype::oid) FROM unnest(address_args) x), ', '), '')"
 						  "      ELSE '' END, object_name"
-						  " FROM pg_event_trigger_dropped_objects() WHERE original", 0))
+						  " FROM pg_catalog.pg_event_trigger_dropped_objects() WHERE original", 0))
 	{
 		char	  **r = (char **) lfirst(lc);
 		Oid			classid = stroid(r[0]);
@@ -445,7 +480,7 @@ ebr_on_sql_drop(PG_FUNCTION_ARGS)
 		if (!ebr_editionable_has(schema, ebr_kind_type(kind)))
 			continue;
 		cls = classid == ProcedureRelationId ? "proc" : classid == RelationRelationId ? "rel" : "type";
-		if (ebr_is_marker(classid, objid))
+		if (ebr_is_dropped_marker(classid, objid))
 			ebr_raise(streq(cls, "rel") ? "42P01" : streq(cls, "type") ? "42704" : "42883", "ORA-04043", NULL,
 					  "%s %s does not exist", kind, S(ident));
 		target = ebr_layer_of(schema, cur);
@@ -467,6 +502,7 @@ ebr_on_sql_drop(PG_FUNCTION_ARGS)
 			ebr_raise("55000", NULL, "Switch to that edition with CALL ebr.set_edition(...).",
 					  "cannot drop %s %s from edition %s: it belongs to edition %s", kind, S(ident), cur, edition);
 	}
+	ebr_registry_write_off();
 	(void) DirectFunctionCall1(ebr_flush_plan_invalidations, (Datum) 0);
 	PG_RETURN_NULL();
 }
@@ -483,11 +519,12 @@ ebr_after_restore(PG_FUNCTION_ARGS)
 	char	  **c;
 	ListCell   *lc;
 
+	ebr_registry_write_on();
 	ebr_qexec("UPDATE ebr.edition SET usable = false,"
 			  " retired_at = (SELECT value::timestamptz FROM ebr.setting WHERE name = 'root_retired_at')"
 			  " WHERE edition_name = 'ora$base' AND EXISTS (SELECT 1 FROM ebr.setting WHERE name = 'root_retired_at')", 0);
 	ebr_qexec("UPDATE ebr.trigger_version tv SET trigger_oid = tg.oid"
-			  " FROM pg_trigger tg WHERE tg.tgrelid = tv.table_oid AND tg.tgname = tv.physical_name", 0);
+			  " FROM pg_catalog.pg_trigger tg WHERE tg.tgrelid = tv.table_oid AND tg.tgname = tv.physical_name", 0);
 	ebr_qexec("UPDATE ebr.trigger_version SET trigger_oid = NULL WHERE nonexistent", 0);
 	foreach(lc, ebr_qrows("SELECT " MARKER_COLS " FROM ebr.nonexistent", 0))
 	{
@@ -496,8 +533,9 @@ ebr_after_restore(PG_FUNCTION_ARGS)
 		ebr_qexec("UPDATE ebr.nonexistent SET objid = $1::oid WHERE marker_id = $2::integer", 2,
 				  oidstr(ebr_find_in_layer(m[2], m[0], m[3], m[4])), m[5]);
 	}
-	ebr_qexec("SELECT ebr._apply_use_grants()", 0);
-	ebr_qexec("SELECT ebr._refresh_defaults()", 0);
+	(void) DirectFunctionCall1(ebr_apply_use_grants_sql, (Datum) 0);
+	(void) DirectFunctionCall1(ebr_refresh_defaults_sql, (Datum) 0);
+	ebr_registry_write_off();
 	c = ebr_qrow("SELECT (SELECT count(*) FROM ebr.edition)::text, (SELECT count(*) FROM ebr.enabled_schema)::text,"
 				 " (SELECT count(*) FROM ebr.trigger_version)::text, (SELECT count(*) FROM ebr.nonexistent)::text,"
 				 " (SELECT count(*) FROM ebr.editioning_view)::text", 0);
@@ -515,11 +553,29 @@ Datum
 ebr_registry_changed(PG_FUNCTION_ARGS)
 {
 	char	   *prev;
+	TriggerData *td;
+	Oid			registry;
 
 	if (!CALLED_AS_TRIGGER(fcinfo))
 		elog(ERROR, "ebr._registry_changed: not called as a trigger");
+	td = (TriggerData *) fcinfo->context;
+	registry = RelationGetRelid(td->tg_relation);
+	{
+		char	   *nsp = get_namespace_name(get_rel_namespace(registry));
+		char	   *relname = get_rel_name(registry);
+		bool		allowed = nsp != NULL && relname != NULL && strcmp(nsp, "ebr") == 0 &&
+			(strcmp(relname, "edition") == 0 || strcmp(relname, "layer") == 0 ||
+			 strcmp(relname, "enabled_schema") == 0 || strcmp(relname, "setting") == 0 ||
+			 strcmp(relname, "trigger_version") == 0 || strcmp(relname, "editioning_view") == 0 ||
+			 strcmp(relname, "registry_gen") == 0);
+
+		if (!allowed)
+			ereport(ERROR,
+					(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+					 errmsg("ebr._registry_changed can only run on pg_ebr registry tables")));
+	}
 	prev = ebr_save_internal();
-	ebr_set_local("ebr.internal", "on");
+	ebr_set_internal(true);
 	ebr_qexec("ALTER TABLE ebr.registry_gen SET (fillfactor = 100)", 0);
 	ebr_restore_internal(prev);
 	return PointerGetDatum(NULL);
@@ -528,6 +584,13 @@ ebr_registry_changed(PG_FUNCTION_ARGS)
 /* -------------------------------------------------------------------------------------------
  * Row-level security helpers for registry writes (96_security.sql)
  * -----------------------------------------------------------------------------------------*/
+
+PG_FUNCTION_INFO_V1(ebr_registry_write_trusted_sql);
+Datum
+ebr_registry_write_trusted_sql(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_BOOL(ebr_registry_write_trusted());
+}
 
 PG_FUNCTION_INFO_V1(ebr_owns_relation);
 Datum
@@ -600,7 +663,7 @@ ebr_lint(PG_FUNCTION_ARGS)
 						  "  WHERE object_type NOT IN ('TRIGGER', 'NON-EXISTENT')),"
 						  " code AS ("
 						  "  SELECT p.oid, p.oid::regprocedure::text AS object, p.prosrc, p.proconfig"
-						  "  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_language l ON l.oid = p.prolang"
+						  "  FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace JOIN pg_catalog.pg_language l ON l.oid = p.prolang"
 						  "  WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'ebr') AND l.lanname IN ('plpgsql', 'sql')"
 						  "    AND p.prosqlbody IS NULL)"
 						  " SELECT DISTINCT c.object, format('names %s.%s with its schema: that always resolves in the root edition layer (L-01)', e.owner, e.object_name)"
@@ -609,7 +672,7 @@ ebr_lint(PG_FUNCTION_ARGS)
 						  " SELECT c.object, 'has its own search_path setting: it ignores the session edition (R-02)'"
 						  " FROM code c"
 						  " WHERE EXISTS (SELECT 1 FROM unnest(c.proconfig) x WHERE x LIKE 'search_path=%')"
-						  "   AND NOT EXISTS (SELECT 1 FROM ebr.trigger_version tv JOIN pg_trigger tg ON tg.oid = tv.trigger_oid"
+						  "   AND NOT EXISTS (SELECT 1 FROM ebr.trigger_version tv JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
 						  "                   WHERE tv.kind <> 'regular' AND tg.tgfoid = c.oid)",
 						  3, "(^|[^a-z0-9_$.\"])", "\\.", "($|[^a-z0-9_$])"))
 	{
@@ -638,6 +701,7 @@ ebr_prepare_uninstall(PG_FUNCTION_ARGS)
 	char	   *chain = ebr_array_arg(ebr_chain(def_ed));
 	ListCell   *lc;
 
+	ebr_registry_write_on();
 	ebr_set_internal(true);
 	foreach(lc, ebr_qrows("SELECT table_oid::oid::text, trigger_name::text FROM (SELECT DISTINCT table_oid, trigger_name FROM ebr.trigger_version WHERE kind = 'regular') d", 0))
 	{
@@ -662,13 +726,18 @@ ebr_prepare_uninstall(PG_FUNCTION_ARGS)
 	{
 		char	  **v = (char **) lfirst(lc);
 
-		if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE oid = $1::oid)", 1, v[0]))
+		if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE oid = $1::oid)", 1, v[0]))
 			ebr_exec(psprintf("DROP TRIGGER %s ON %s", qi(v[1]), v[2]), 0);
 		if (!streq(v[3], "regular"))
 			ereport(NOTICE, (errmsg_internal("pg_ebr: %s crossedition trigger %s on %s removed", v[3], v[4], v[2])));
 	}
 	foreach(lc, ebr_qlist("SELECT view_oid::oid::text FROM ebr.editioning_view WHERE read_only", 0))
-		ebr_qexec("SELECT ebr._set_read_only_trigger($1::oid, false)", 1, (char *) lfirst(lc));
+	{
+		Oid			view = (Oid) strtoul((char *) lfirst(lc), NULL, 10);
+
+		(void) DirectFunctionCall2(ebr_set_read_only_trigger_sql,
+								   ObjectIdGetDatum(view), BoolGetDatum(false));
+	}
 	foreach(lc, ebr_qrows("SELECT " MARKER_COLS " FROM ebr.nonexistent", 0))
 	{
 		char	  **m = (char **) lfirst(lc);
@@ -679,7 +748,9 @@ ebr_prepare_uninstall(PG_FUNCTION_ARGS)
 	ebr_qexec("DELETE FROM ebr.trigger_version", 0);
 	ebr_qexec("DELETE FROM ebr.nonexistent", 0);
 	ebr_qexec("UPDATE ebr.editioning_view SET read_only = false", 0);
+	ebr_registry_write_off();
 	ebr_set_internal(false);
+	ebr_set_uninstall_prepared(true);
 	ereport(NOTICE, (errmsg_internal("pg_ebr: ready for DROP EXTENSION; the application keeps the behaviour of edition %s", def_ed)));
 	PG_RETURN_VOID();
 }
@@ -706,6 +777,7 @@ ebr_actualize_if_inherited(PG_FUNCTION_ARGS)
 	if (streq(nsp, target) || !ebr_list_has(chain_tail(cur), edition))
 		PG_RETURN_BOOL(false);
 	ebr_exec(ebr_definition_sql(classid, objid, target, edition, false), 0);
+	ebr_reown_in_layer(classid, objid, target);
 	PG_RETURN_BOOL(true);
 }
 
@@ -798,7 +870,8 @@ ebr_trigger_for_alter(PG_FUNCTION_ARGS)
 	physical = v[3];
 	if (!streq(v[2], cur))
 	{
-		ebr_qexec("SELECT ebr._rebind_trigger($1::integer, $2, $3)", 3, v[0], cur, v[2]);
+		(void) DirectFunctionCall3(ebr_rebind_trigger_sql, Int32GetDatum(atoi(v[0])),
+								   CStringGetTextDatum(cur), CStringGetTextDatum(v[2]));
 		physical = ebr_qtext("SELECT physical_name::text FROM (" VISIBLE_TRIGGER_SQL ") v", 3, table, trigger, cur);
 	}
 	if (physical == NULL)
@@ -847,7 +920,7 @@ Datum
 ebr_base_schema_oids(PG_FUNCTION_ARGS)
 {
 	char	   *v = ebr_qtext("SELECT coalesce(array_agg(n.oid), '{}')::text FROM ebr.enabled_schema s"
-							  " JOIN pg_namespace n ON n.nspname = s.schema_name", 0);
+							  " JOIN pg_catalog.pg_namespace n ON n.nspname = s.schema_name", 0);
 
 	PG_RETURN_DATUM(OidInputFunctionCall(F_ARRAY_IN, v, OIDOID, -1));
 }

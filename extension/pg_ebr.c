@@ -57,6 +57,7 @@
 #include "utils/syscache.h"
 #include "access/table.h"
 #include "funcapi.h"
+#include "storage/lmgr.h"
 #include "utils/acl.h"
 #include "rewrite/prs2lock.h"
 #include "access/heapam.h"
@@ -73,6 +74,8 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 
+#include "ebr_common.h"
+
 PG_MODULE_MAGIC;
 
 void		_PG_init(void);
@@ -88,10 +91,14 @@ typedef struct Version
 	char	   *ev_name;		/* editioning view of a row trigger declared on it, or NULL */
 	char	   *name;			/* logical trigger name */
 	Oid			trigger_oid;	/* physical trigger */
+	int8		memo;			/* regular-version dispatch memo: -1 unknown */
 } Version;
 
 static MemoryContext cache_cxt = NULL;
 static bool loaded = false;
+static bool cache_loading = false;
+static int cache_spi_depth = 0;
+static uint64 cache_generation = 0;
 static bool callback_registered = false;
 static Oid	gen_relid = InvalidOid;
 
@@ -101,8 +108,7 @@ static int *ed_parent = NULL;
 
 static int	n_versions = 0;
 static Version *versions = NULL;
-static int32 max_id = -1;
-static Version **by_id = NULL;
+static Version **by_id = NULL;		/* sorted by version id, for binary search */
 static int *group_start = NULL;
 static int *group_len = NULL;
 
@@ -127,16 +133,18 @@ static Oid *ev_view_oid = NULL;
 static Oid *ev_table_oid = NULL;
 static char **ev_view_name = NULL;
 
-static char *sess_path = NULL;
-static Oid	sess_user = InvalidOid;
-static int	sess_ed = -1;
-static int8 *memo = NULL;		/* regular versions, for the current session edition: -1 unknown */
+static int		sess_ed = -1;
+static uint64	sess_generation = 0;
+static bool		sess_valid = false;
 
 static void
 inval_callback(Datum arg, Oid relid)
 {
 	if (relid == InvalidOid || relid == gen_relid)
+	{
 		loaded = false;
+		cache_generation++;
+	}
 }
 
 static int
@@ -146,6 +154,44 @@ ed_index(const char *name)
 		if (strcmp(ed_names[i], name) == 0)
 			return i;
 	return -1;
+}
+
+static int
+version_ptr_cmp(const void *a, const void *b)
+{
+	Version *const *va = (Version *const *) a;
+	Version *const *vb = (Version *const *) b;
+
+	if ((*va)->id < (*vb)->id)
+		return -1;
+	if ((*va)->id > (*vb)->id)
+		return 1;
+	return 0;
+}
+
+/* IDs are registry data, not array offsets.  Keep them out of allocation
+ * sizes and look them up in the sorted pointer array instead. */
+static Version *
+find_version(int32 id)
+{
+	int			lo = 0,
+				hi = n_versions - 1;
+
+	if (id <= 0 || by_id == NULL)
+		return NULL;
+	while (lo <= hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+		Version    *v = by_id[mid];
+
+		if (v->id == id)
+			return v;
+		if (v->id < id)
+			lo = mid + 1;
+		else
+			hi = mid - 1;
+	}
+	return NULL;
 }
 
 /* position of edition x in the chain of edition y (0 = y itself), or -1 */
@@ -174,6 +220,7 @@ load_cache(void)
 	char	  **parent_names;
 	int			ret;
 	int			n_groups = 0;
+	uint64		generation;
 
 	if (!callback_registered)
 	{
@@ -184,14 +231,15 @@ load_cache(void)
 		cache_cxt = AllocSetContextCreate(TopMemoryContext, "pg_ebr cache", ALLOCSET_SMALL_SIZES);
 	else
 		MemoryContextReset(cache_cxt);
-	sess_path = NULL;
+	sess_valid = false;
 	sess_ed = -1;
-	memo = NULL;
 	n_xfuncs = 0;
 	n_evs = 0;
 
-	/* an invalidation arriving while we load clears this again, forcing a reload */
-	loaded = true;
+	/* Do not publish a partially loaded cache.  An invalidation arriving
+	 * during loading is handled by the callback and forces another reload. */
+	generation = cache_generation;
+	loaded = false;
 	gen_relid = get_relname_relid("registry_gen", get_namespace_oid("ebr", false));
 
 	if (SPI_connect() != SPI_OK_CONNECT)
@@ -200,6 +248,8 @@ load_cache(void)
 	ret = SPI_execute("SELECT edition_name, parent_name FROM ebr.edition", true, 0);
 	if (ret != SPI_OK_SELECT)
 		elog(ERROR, "pg_ebr: cannot read ebr.edition");
+	if (SPI_processed > INT_MAX)
+		elog(ERROR, "pg_ebr: too many editions to cache");
 	n_editions = (int) SPI_processed;
 	ed_names = MemoryContextAllocZero(cache_cxt, sizeof(char *) * Max(n_editions, 1));
 	ed_parent = MemoryContextAllocZero(cache_cxt, sizeof(int) * Max(n_editions, 1));
@@ -216,11 +266,12 @@ load_cache(void)
 					  "FROM ebr.trigger_version ORDER BY table_oid::oid, trigger_name", true, 0);
 	if (ret != SPI_OK_SELECT)
 		elog(ERROR, "pg_ebr: cannot read ebr.trigger_version");
+	if (SPI_processed > INT_MAX)
+		elog(ERROR, "pg_ebr: too many trigger versions to cache");
 	n_versions = (int) SPI_processed;
 	versions = MemoryContextAllocZero(cache_cxt, sizeof(Version) * Max(n_versions, 1));
 	group_start = MemoryContextAllocZero(cache_cxt, sizeof(int) * Max(n_versions, 1));
 	group_len = MemoryContextAllocZero(cache_cxt, sizeof(int) * Max(n_versions, 1));
-	max_id = -1;
 	{
 		Oid			prev_table = InvalidOid;
 		char	   *prev_name = NULL;
@@ -236,6 +287,11 @@ load_cache(void)
 			char	   *kind = spi_text(tup, desc, 5);
 
 			v->id = DatumGetInt32(SPI_getbinval(tup, desc, 1, &isnull));
+			if (v->id <= 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("pg_ebr: invalid trigger version id %d", v->id)));
+			v->memo = -1;
 			v->table = DatumGetObjectId(SPI_getbinval(tup, desc, 2, &isnull));
 			v->edition = ed_index(ed);
 			v->kind = strcmp(kind, "regular") == 0 ? 'r' : (strcmp(kind, "forward") == 0 ? 'f' : 'v');
@@ -254,8 +310,6 @@ load_cache(void)
 			group_len[n_groups - 1]++;
 			prev_table = v->table;
 			prev_name = name;
-			if (v->id > max_id)
-				max_id = v->id;
 		}
 	}
 	ret = SPI_execute("SELECT view_oid::oid, table_oid::oid, view_name::text FROM ebr.editioning_view", true, 0);
@@ -274,55 +328,141 @@ load_cache(void)
 		ev_view_name[i] = spi_text(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 3);
 	}
 
-	ret = SPI_execute("SELECT DISTINCT ON (tg.tgfoid) tg.tgfoid, tv.kind, tv.edition_name "
-					  "FROM ebr.trigger_version tv JOIN pg_trigger tg ON tg.oid = tv.trigger_oid "
+	ret = SPI_execute("SELECT tg.tgfoid, tv.kind, tv.edition_name "
+					  "FROM ebr.trigger_version tv JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid "
 					  "WHERE tv.kind <> 'regular' AND NOT tv.nonexistent ORDER BY tg.tgfoid, tv.version_id", true, 0);
 	if (ret != SPI_OK_SELECT)
 		elog(ERROR, "pg_ebr: cannot read crossedition functions");
-	n_xfuncs = (int) SPI_processed;
-	xfunc_oid = MemoryContextAllocZero(cache_cxt, sizeof(Oid) * Max(n_xfuncs, 1));
-	xfunc_kind = MemoryContextAllocZero(cache_cxt, sizeof(char) * Max(n_xfuncs, 1));
-	xfunc_ed = MemoryContextAllocZero(cache_cxt, sizeof(int) * Max(n_xfuncs, 1));
-	for (int i = 0; i < n_xfuncs; i++)
+	if (SPI_processed > INT_MAX)
+		elog(ERROR, "pg_ebr: too many crossedition functions to cache");
 	{
-		bool		isnull;
-		char	   *kind = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2);
-		char	   *ed = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 3);
+		int			n_rows = (int) SPI_processed;
 
-		xfunc_oid[i] = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull));
-		xfunc_kind[i] = strcmp(kind, "forward") == 0 ? 'f' : 'v';
-		xfunc_ed[i] = ed_index(ed);
+		n_xfuncs = 0;
+		xfunc_oid = MemoryContextAllocZero(cache_cxt, sizeof(Oid) * Max(n_rows, 1));
+		xfunc_kind = MemoryContextAllocZero(cache_cxt, sizeof(char) * Max(n_rows, 1));
+		xfunc_ed = MemoryContextAllocZero(cache_cxt, sizeof(int) * Max(n_rows, 1));
+		for (int i = 0; i < n_rows; i++)
+		{
+			bool		isnull;
+			Oid			fn = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull));
+			char	   *kind = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 2);
+			char	   *ed = SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 3);
+			char		k = strcmp(kind, "forward") == 0 ? 'f' : 'v';
+			int			e = ed_index(ed);
+			int			j;
+
+			for (j = 0; j < n_xfuncs; j++)
+				if (xfunc_oid[j] == fn)
+					break;
+			if (j < n_xfuncs)
+			{
+				/* One fmgr invocation has only a function OID.  Refuse an
+				 * ambiguous legacy registry instead of silently choosing one
+				 * of its trigger contexts. */
+				if (xfunc_kind[j] != k || xfunc_ed[j] != e)
+					ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+									errmsg("pg_ebr: crossedition function %u has conflicting trigger contexts", fn)));
+				continue;
+			}
+			xfunc_oid[n_xfuncs] = fn;
+			xfunc_kind[n_xfuncs] = k;
+			xfunc_ed[n_xfuncs] = e;
+			n_xfuncs++;
+		}
 	}
 
-	by_id = MemoryContextAllocZero(cache_cxt, sizeof(Version *) * (max_id + 1 > 0 ? max_id + 1 : 1));
+	by_id = MemoryContextAllocZero(cache_cxt, sizeof(Version *) * Max(n_versions, 1));
 	for (int i = 0; i < n_versions; i++)
-		by_id[versions[i].id] = &versions[i];
-	memo = MemoryContextAlloc(cache_cxt, sizeof(int8) * (max_id + 1 > 0 ? max_id + 1 : 1));
-	memset(memo, -1, sizeof(int8) * (max_id + 1 > 0 ? max_id + 1 : 1));
+		by_id[i] = &versions[i];
+	qsort(by_id, n_versions, sizeof(Version *), version_ptr_cmp);
 
 	SPI_finish();
+	loaded = (generation == cache_generation);
+}
+
+/* A registry invalidation can arrive while SPI is loading the cache.  Never
+ * consume a partially loaded generation: retry a bounded number of times and
+ * fail closed if the registry is changing faster than we can snapshot it. */
+static void
+ensure_cache(void)
+{
+	if (loaded)
+		return;
+	if (cache_loading)
+		elog(ERROR, "pg_ebr: recursive registry cache load");
+	cache_loading = true;
+	PG_TRY();
+	{
+		for (int attempt = 0; !loaded; attempt++)
+		{
+			if (attempt >= 3)
+				elog(ERROR, "pg_ebr: registry changed repeatedly while loading its cache");
+			load_cache();
+		}
+	}
+	PG_CATCH();
+	{
+		cache_loading = false;
+		loaded = false;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	cache_loading = false;
 }
 
 /* The session edition, derived exactly as the PL/pgSQL version does (ebr.current_edition()). */
 static void
 refresh_session(void)
 {
-	const char *path = namespace_search_path ? namespace_search_path : "";
-	Oid			user = GetUserId();
-	char	   *name;
+	/* USE grants, role defaults and role membership can change without a
+	 * search_path change.  Re-evaluate the authorization predicate, but keep
+	 * memoized dispatch decisions until the edition or registry generation
+	 * actually changes.  SPI can run fmgr hooks; the depth guard prevents a
+	 * nested hook from resetting the cache underneath this call. */
+	for (int attempt = 0; attempt < 3; attempt++)
+	{
+		uint64		generation = cache_generation;
+		int			new_ed = -1;
 
-	if (sess_path != NULL && user == sess_user && strcmp(path, sess_path) == 0)
+		cache_spi_depth++;
+		PG_TRY();
+		{
+			if (SPI_connect() != SPI_OK_CONNECT)
+				elog(ERROR, "pg_ebr: SPI_connect failed");
+			if (SPI_execute("SELECT ebr.current_edition()", true, 1) != SPI_OK_SELECT)
+				elog(ERROR, "pg_ebr: cannot evaluate ebr.current_edition()");
+			if (SPI_processed == 1)
+			{
+				char	   *name = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+
+				if (name != NULL)
+					new_ed = ed_index(name);
+			}
+			SPI_finish();
+		}
+		PG_FINALLY();
+		{
+			cache_spi_depth--;
+		}
+		PG_END_TRY();
+
+		if (!loaded || generation != cache_generation)
+		{
+			ensure_cache();
+			continue;
+		}
+		if (!sess_valid || new_ed != sess_ed || generation != sess_generation)
+		{
+			for (int i = 0; i < n_versions; i++)
+				versions[i].memo = -1;
+			sess_ed = new_ed;
+			sess_generation = generation;
+			sess_valid = true;
+		}
 		return;
-	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "pg_ebr: SPI_connect failed");
-	if (SPI_execute("SELECT ebr.current_edition()", true, 1) != SPI_OK_SELECT)
-		elog(ERROR, "pg_ebr: cannot evaluate ebr.current_edition()");
-	name = SPI_processed == 1 ? SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1) : NULL;
-	sess_ed = name ? ed_index(name) : -1;
-	SPI_finish();
-	sess_path = MemoryContextStrdup(cache_cxt, path);
-	sess_user = user;
-	memset(memo, -1, sizeof(int8) * (max_id + 1 > 0 ? max_id + 1 : 1));
+	}
+	elog(ERROR, "pg_ebr: session edition changed repeatedly while reading the registry");
 }
 
 static Oid	dml_via_view(Oid table);
@@ -335,11 +475,15 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 	int32		id = PG_GETARG_INT32(0);
 	Version    *v;
 
-	if (!loaded)
-		load_cache();
-	v = (id >= 0 && id <= max_id) ? by_id[id] : NULL;
+	ensure_cache();
+	v = find_version(id);
 	if (v == NULL || v->nonexistent)
 		PG_RETURN_BOOL(false);
+
+	/* R-29: apply mode has priority over the surrounding trigger context.
+	 * Nested apply is rejected by ebr_apply_forward(), so this is deterministic. */
+	if (apply_version >= 0)
+		PG_RETURN_BOOL(apply_version == id);
 
 	/* R-28: DML issued from a crossedition trigger body (context from the fmgr hook) */
 	if (xt_depth > 0)
@@ -355,11 +499,13 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(v->edition != ctx_ed && chain_pos(v->edition, ctx_ed) >= 0);
 	}
 
-	/* R-29: while ebr._apply_forward() runs, only the applied trigger fires */
-	if (apply_version >= 0)
-		PG_RETURN_BOOL(apply_version == id);
-
 	refresh_session();
+	/* refresh_session() runs SPI and an invalidation may have reloaded the
+	 * cache.  Never keep a Version pointer across that boundary. */
+	ensure_cache();
+	v = find_version(id);
+	if (v == NULL || v->nonexistent)
+		PG_RETURN_BOOL(false);
 	if (sess_ed < 0)
 		PG_RETURN_BOOL(false);
 	if (v->kind == 'f')			/* R-25 */
@@ -368,7 +514,7 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(chain_pos(v->edition, sess_ed) >= 0);
 
 	/* R-19: the nearest regular version of this logical trigger in the session chain */
-	if (memo[id] < 0)
+	if (v->memo < 0)
 	{
 		int			best_pos = INT_MAX;
 		int32		best_id = -1;
@@ -386,9 +532,9 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 				best_id = versions[i].id;
 			}
 		}
-		memo[id] = (best_id == id) ? 1 : 0;
+		v->memo = (best_id == id) ? 1 : 0;
 	}
-	if (memo[id] != 1)
+	if (v->memo != 1)
 		PG_RETURN_BOOL(false);
 	/* R-21: a row trigger declared on an editioning view fires only for DML through it */
 	if (v->ev_name != NULL)
@@ -486,25 +632,47 @@ ebr_needs_fmgr_hook(Oid fn)
 {
 	if (prev_needs_fmgr_hook && prev_needs_fmgr_hook(fn))
 		return true;
-	/* fail safe: without a loaded cache no context is pushed, so regular triggers still fire */
-	return loaded && xfunc_index(fn) >= 0;
+	if (!IsTransactionState() || creating_extension ||
+		!OidIsValid(get_extension_oid("pg_ebr", true)))
+		return false;
+	/* A registry invalidation may have unloaded the cache since the previous
+	 * call.  Load it here rather than failing open and losing the context,
+	 * except while another cache/SPI operation is already in progress. */
+	if (cache_loading || cache_spi_depth > 0)
+		return false;
+	ensure_cache();
+	return xfunc_index(fn) >= 0;
 }
 
 static void
 ebr_fmgr_hook(FmgrHookEventType event, FmgrInfo *flinfo, Datum *private)
 {
-	int			i = loaded ? xfunc_index(flinfo->fn_oid) : -1;
+	int			i;
 
-	if (i >= 0)
+	if (event == FHET_START)
 	{
-		if (event == FHET_START && xt_depth < MAX_XT_DEPTH)
+		*private = Int32GetDatum(0);
+		if (IsTransactionState() && !creating_extension && !cache_loading && cache_spi_depth == 0 &&
+			OidIsValid(get_extension_oid("pg_ebr", true)))
 		{
-			xt_kind[xt_depth] = xfunc_kind[i];
-			xt_ed[xt_depth] = xfunc_ed[i];
-			xt_depth++;
-			*private = Int32GetDatum(1);
+			ensure_cache();
+			i = xfunc_index(flinfo->fn_oid);
+			if (i >= 0)
+			{
+				if (xt_depth >= MAX_XT_DEPTH)
+					elog(ERROR, "pg_ebr: too many nested crossedition trigger calls");
+				xt_kind[xt_depth] = xfunc_kind[i];
+				xt_ed[xt_depth] = xfunc_ed[i];
+				xt_depth++;
+				*private = Int32GetDatum(1);
+			}
 		}
-		else if ((event == FHET_END || event == FHET_ABORT) && DatumGetInt32(*private) == 1 && xt_depth > 0)
+	}
+	else if (event == FHET_END || event == FHET_ABORT)
+	{
+		/* Pop based on this invocation's private flag, not on the current
+		 * cache: invalidation during the body must not leak xt_depth. */
+		if (DatumGetInt32(*private) == 1 && xt_depth > 0)
 		{
 			xt_depth--;
 			*private = Int32GetDatum(0);
@@ -527,6 +695,7 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 {
 	int32		version = PG_GETARG_INT32(0);
 	int32		batch = PG_ARGISNULL(1) ? 0 : PG_GETARG_INT32(1);
+
 	char	   *after = PG_ARGISNULL(2) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(2));
 	Version    *v;
 	Oid			relid;
@@ -534,18 +703,39 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 	char	   *col;
 	char	   *pk = NULL;
 	char	   *pktype = NULL;
+	char	   *edition_name = NULL;
 	char	   *sql;
 	char	   *last = NULL;
 	char	   *count = NULL;
 	Datum		elems[2];
 	MemoryContext caller = CurrentMemoryContext;
+	int32		previous_apply = apply_version;
 
-	if (!loaded)
-		load_cache();
-	v = (version >= 0 && version <= max_id) ? by_id[version] : NULL;
+	if (apply_version >= 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_ACTIVE_SQL_TRANSACTION),
+				 errmsg("nested crossedition trigger apply is not supported")));
+	if (!PG_ARGISNULL(1) && batch <= 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("batch_size must be greater than zero")));
+	ensure_cache();
+	v = find_version(version);
 	if (v == NULL || v->kind != 'f' || v->nonexistent)
 		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT), errmsg("trigger version %d is not a forward crossedition trigger", version)));
 	relid = v->table;
+	if (v->edition >= 0)
+		edition_name = MemoryContextStrdup(caller, ed_names[v->edition]);
+	if (v->edition < 0 ||
+		!ebr_qbool("SELECT $1 = ANY (ebr._descendants($2))", 2,
+				   edition_name, ebr_current_edition()))
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("permission denied to apply this crossedition trigger version")));
+	if (pg_class_aclcheck(relid, GetUserId(), ACL_UPDATE) != ACLCHECK_OK)
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("permission denied to update table %s", get_rel_name(relid))));
 	rel = quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid));
 
 	if (SPI_connect() != SPI_OK_CONNECT)
@@ -554,7 +744,7 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 		Oid			types[1] = {OIDOID};
 		Datum		values[1] = {ObjectIdGetDatum(relid)};
 
-		SPI_execute_with_args("SELECT attname::text FROM pg_attribute WHERE attrelid = $1 AND attnum > 0 "
+		SPI_execute_with_args("SELECT attname::text FROM pg_catalog.pg_attribute WHERE attrelid = $1 AND attnum > 0 "
 							  "AND NOT attisdropped AND attgenerated = '' AND attidentity <> 'a' ORDER BY attnum LIMIT 1",
 							  1, types, values, NULL, true, 1);
 		if (SPI_processed != 1)
@@ -562,8 +752,8 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 		col = MemoryContextStrdup(caller, SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1));
 		if (batch > 0)
 		{
-			SPI_execute_with_args("SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) FROM pg_index i "
-								  "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] "
+			SPI_execute_with_args("SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_index i "
+								  "JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] "
 								  "WHERE i.indrelid = $1 AND i.indisprimary AND i.indnatts = 1",
 								  1, types, values, NULL, true, 1);
 			if (SPI_processed != 1)
@@ -596,7 +786,7 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 	}
 	PG_FINALLY();
 	{
-		apply_version = -1;
+		apply_version = previous_apply;
 	}
 	PG_END_TRY();
 	SPI_finish();
@@ -610,6 +800,25 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 
 		PG_RETURN_ARRAYTYPE_P(construct_md_array(elems, nulls, 1, dims, lbs, TEXTOID, -1, false, TYPALIGN_INT));
 	}
+}
+
+/* Call the SQL-entry C routine without going through an executable SQL function.
+ * fcinfo->args[].isnull is set explicitly because batch and after are nullable. */
+Datum
+ebr_apply_forward_call(int32 version, int32 batch, bool batch_given, const char *after)
+{
+	FmgrInfo	flinfo;
+	LOCAL_FCINFO(fcinfo, 3);
+
+	memset(&flinfo, 0, sizeof(flinfo));
+	InitFunctionCallInfoData(*fcinfo, &flinfo, 3, InvalidOid, NULL, NULL);
+	fcinfo->args[0].value = Int32GetDatum(version);
+	fcinfo->args[1].value = Int32GetDatum(batch);
+	fcinfo->args[2].value = after != NULL ? CStringGetTextDatum(after) : (Datum) 0;
+	fcinfo->args[0].isnull = false;
+	fcinfo->args[1].isnull = !batch_given;
+	fcinfo->args[2].isnull = after == NULL;
+	return ebr_apply_forward(fcinfo);
 }
 
 /* -------------------------------------------------------------------------------------------
@@ -681,8 +890,7 @@ ebr_ExecutorStart(QueryDesc *qd, int eflags)
 				{
 					int			i;
 
-					if (!loaded)
-						load_cache();
+					ensure_cache();
 					i = ev_index(rte->relid);
 					if (i >= 0)
 					{
@@ -851,6 +1059,7 @@ ebr_ev_trigger(PG_FUNCTION_ARGS)
 	FmgrInfo	flinfo;
 	Datum		result;
 	HeapTuple	rt;
+	MemoryContext caller = CurrentMemoryContext;
 
 	if (!CALLED_AS_TRIGGER(fcinfo) || !TRIGGER_FIRED_FOR_ROW(td->tg_event))
 		elog(ERROR, "ebr._ev_trigger: not called as a row trigger");
@@ -875,18 +1084,29 @@ ebr_ev_trigger(PG_FUNCTION_ARGS)
 
 	vtg = *tg;
 	/* the logical trigger name, from the registry (physical names carry the edition) */
-	if (!loaded)
-		load_cache();
+	ensure_cache();
 	vtg.tgname = tg->tgname;
 	for (int i = 0; i < n_versions; i++)
 		if (versions[i].trigger_oid == tg->tgoid)
 		{
-			vtg.tgname = versions[i].name;
+			/* The cache can be reset by nested DDL in the user function.
+			 * Give TG_NAME storage owned by the caller, not by cache_cxt. */
+			vtg.tgname = MemoryContextStrdup(caller, versions[i].name);
 			break;
 		}
 	vtg.tgnargs = tg->tgnargs - 1;
 	vtg.tgargs = tg->tgargs + 1;
 	fn = DatumGetObjectId(DirectFunctionCall1(regprocedurein, CStringGetDatum(tg->tgargs[0])));
+	/*
+	 * The function to run comes from a trigger argument, and any table owner can attach this
+	 * wrapper to a table with a plain CREATE TRIGGER (ebr._ev_trigger is executable by PUBLIC).
+	 * Invoking a function that does not return trigger reads its result as a HeapTuple pointer -- a
+	 * wild dereference that crashes the backend. Refuse it.
+	 */
+	if (get_func_rettype(fn) != TRIGGEROID)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("function %s does not return trigger", tg->tgargs[0])));
 	vtg.tgfoid = fn;
 	vtd.tg_trigger = &vtg;
 
@@ -930,16 +1150,13 @@ static bool hooks_enabled = true;
 static bool
 hooks_active(void)
 {
-	const char *internal;
-
 	/* never while an extension script runs (pg_ebr's own install or update included) */
 	if (!hooks_enabled || !IsTransactionState() || creating_extension)
 		return false;
 	if (!OidIsValid(get_extension_oid("pg_ebr", true)))
 		return false;
 	/* pg_ebr's own DDL is never routed */
-	internal = GetConfigOption("ebr.internal", true, false);
-	if (internal != NULL && strcmp(internal, "on") == 0)
+	if (ebr_in_internal())
 		return false;
 	return true;
 }
@@ -970,21 +1187,17 @@ spi_value(const char *sql, int nargs, Oid *types, Datum *values)
 static void
 actualize_if_inherited(Oid classid, Oid objid)
 {
-	Oid			types[2] = {OIDOID, OIDOID};
-	Datum		values[2] = {ObjectIdGetDatum(classid), ObjectIdGetDatum(objid)};
-
 	if (OidIsValid(objid))
-		(void) spi_value("SELECT ebr._actualize_if_inherited($1, $2)", 2, types, values);
+		(void) DirectFunctionCall2(ebr_actualize_if_inherited,
+								   ObjectIdGetDatum(classid), ObjectIdGetDatum(objid));
 }
 
 static void
 guard_qualified_change(Oid classid, Oid objid)
 {
-	Oid			types[2] = {OIDOID, OIDOID};
-	Datum		values[2] = {ObjectIdGetDatum(classid), ObjectIdGetDatum(objid)};
-
 	if (OidIsValid(objid))
-		(void) spi_value("SELECT ebr._guard_qualified_change($1, $2)", 2, types, values);
+		(void) DirectFunctionCall2(ebr_guard_qualified_change,
+								   ObjectIdGetDatum(classid), ObjectIdGetDatum(objid));
 }
 
 static bool
@@ -1092,16 +1305,64 @@ route_alter_table(AlterTableStmt *stmt)
 	{
 		AlterTableCmd *cmd = (AlterTableCmd *) lfirst(lc);
 
+		if (cmd->subtype == AT_EnableTrigAll || cmd->subtype == AT_DisableTrigAll ||
+			cmd->subtype == AT_EnableTrigUser || cmd->subtype == AT_DisableTrigUser)
+		{
+			Oid			types[1] = {OIDOID};
+			Datum		values[1] = {ObjectIdGetDatum(relid)};
+			char	   *registered = spi_value("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version"
+											   " WHERE table_oid = $1::oid AND trigger_oid IS NOT NULL)",
+										  1, types, values);
+
+			/* ALL and USER would cross physical edition boundaries without a
+			 * logical trigger name to route.  Refuse them on registered tables. */
+			if (registered != NULL && strcmp(registered, "t") == 0 && !superuser())
+				ebr_raise("55000", NULL, "Enable or disable each logical trigger by name instead.",
+						  "cannot use TRIGGER ALL or USER on a table with editioned trigger versions");
+			continue;
+		}
 		if ((cmd->subtype == AT_EnableTrig || cmd->subtype == AT_EnableAlwaysTrig ||
 			 cmd->subtype == AT_EnableReplicaTrig || cmd->subtype == AT_DisableTrig) &&
-			cmd->name != NULL && !OidIsValid(get_trigger_oid(relid, cmd->name, true)))
+			cmd->name != NULL)
 		{
-			Oid			types[2] = {OIDOID, NAMEOID};
-			Datum		values[2] = {ObjectIdGetDatum(relid), CStringGetDatum(cmd->name)};
-			char	   *phys = spi_value("SELECT ebr._trigger_for_alter($1::regclass, $2)", 2, types, values);
+			Oid			trigger_oid = get_trigger_oid(relid, cmd->name, true);
 
-			if (phys != NULL)
-				cmd->name = phys;
+			if (OidIsValid(trigger_oid))
+			{
+				/* A physical name is not a logical-name request.  It may be
+				 * altered natively only when it belongs to the session edition;
+				 * otherwise force the per-edition logical API. */
+				Oid			types[1] = {OIDOID};
+				Datum		values[1] = {ObjectIdGetDatum(trigger_oid)};
+				char	   *owner = spi_value("SELECT edition_name FROM ebr.trigger_version WHERE trigger_oid = $1::oid LIMIT 1",
+											 1, types, values);
+
+				if (owner != NULL)
+				{
+					char	   *cur = ebr_current_edition();
+
+					if (strcmp(owner, cur) != 0)
+						ebr_raise("55000", NULL,
+								  psprintf("Use the logical trigger name in edition %s.", cur),
+								  "cannot alter trigger version %s from edition %s: it belongs to edition %s",
+								  cmd->name, cur, owner);
+				}
+			}
+			else
+			{
+				Name		trigger_name = (Name) palloc0(NAMEDATALEN);
+				Datum		result;
+
+				namestrcpy(trigger_name, cmd->name);
+				result = DirectFunctionCall2(ebr_trigger_for_alter,
+											 ObjectIdGetDatum(relid), NameGetDatum(trigger_name));
+				if (result != (Datum) 0)
+				{
+					Name		physical = DatumGetName(result);
+
+					cmd->name = pstrdup(NameStr(*physical));
+				}
+			}
 		}
 	}
 }
@@ -1117,10 +1378,9 @@ handle_create_ev_trigger(CreateTrigStmt *stmt)
 	Oid			fn;
 	ArrayBuildState *cols = NULL;
 	ArrayBuildState *args = NULL;
+	ArrayType  *column_array = NULL;
+	ArrayType  *arg_array = NULL;
 	ListCell   *lc;
-	Oid			atypes[8] = {OIDOID, NAMEOID, BOOLOID, INT4OID, TEXTARRAYOID, OIDOID, TEXTARRAYOID, BOOLOID};
-	Datum		avalues[8];
-	char		anulls[8] = {' ', ' ', ' ', ' ', 'n', ' ', 'n', ' '};
 
 	if (!OidIsValid(relid) || get_rel_relkind(relid) != RELKIND_VIEW || !stmt->row ||
 		(stmt->timing & TRIGGER_TYPE_INSTEAD) != 0)
@@ -1138,28 +1398,13 @@ handle_create_ev_trigger(CreateTrigStmt *stmt)
 		cols = accumArrayResult(cols, CStringGetTextDatum(strVal(lfirst(lc))), false, TEXTOID, CurrentMemoryContext);
 	foreach(lc, stmt->args)
 		args = accumArrayResult(args, CStringGetTextDatum(strVal(lfirst(lc))), false, TEXTOID, CurrentMemoryContext);
-	avalues[0] = ObjectIdGetDatum(relid);
-	avalues[1] = CStringGetDatum(stmt->trigname);
-	avalues[2] = BoolGetDatum((stmt->timing & TRIGGER_TYPE_BEFORE) != 0);
-	avalues[3] = Int32GetDatum(stmt->events);
 	if (cols != NULL)
-	{
-		avalues[4] = makeArrayResult(cols, CurrentMemoryContext);
-		anulls[4] = ' ';
-	}
-	avalues[5] = ObjectIdGetDatum(fn);
+		column_array = DatumGetArrayTypeP(makeArrayResult(cols, CurrentMemoryContext));
 	if (args != NULL)
-	{
-		avalues[6] = makeArrayResult(args, CurrentMemoryContext);
-		anulls[6] = ' ';
-	}
-	avalues[7] = BoolGetDatum(stmt->replace);
-	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "pg_ebr: SPI_connect failed");
-	if (SPI_execute_with_args("SELECT ebr._create_ev_trigger($1, $2, $3, $4, $5, $6, $7, $8)",
-							  8, atypes, avalues, anulls, false, 1) < 0)
-		elog(ERROR, "pg_ebr: creating the editioning view trigger failed");
-	SPI_finish();
+		arg_array = DatumGetArrayTypeP(makeArrayResult(args, CurrentMemoryContext));
+	(void) ebr_create_ev_trigger_call(relid, stmt->trigname,
+									  (stmt->timing & TRIGGER_TYPE_BEFORE) != 0, stmt->events,
+									  column_array, fn, arg_array, stmt->replace);
 	return true;
 }
 
@@ -1245,6 +1490,38 @@ route_grant(GrantStmt *stmt)
 }
 
 static void
+guard_extension_drop(DropStmt *stmt)
+{
+	ListCell   *lc;
+	bool		drops_ebr = false;
+
+	if (stmt->removeType != OBJECT_EXTENSION)
+		return;
+	foreach(lc, stmt->objects)
+	{
+		Node	   *obj = (Node *) lfirst(lc);
+
+		if (IsA(obj, String) && strcmp(strVal(obj), "pg_ebr") == 0)
+		{
+			drops_ebr = true;
+			break;
+		}
+	}
+	if (!drops_ebr)
+		return;
+	if (ebr_in_internal())
+		return;
+	if (ebr_uninstall_prepared())
+	{
+		/* The token is one-shot, even if the subsequent DROP fails. */
+		ebr_set_uninstall_prepared(false);
+		return;
+	}
+	ebr_raise("2BP01", NULL, "Call ebr.prepare_uninstall() first.",
+			  "DROP EXTENSION pg_ebr requires an explicit uninstall preparation");
+}
+
+static void
 ebr_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTree,
 				   ProcessUtilityContext context, ParamListInfo params,
 				   QueryEnvironment *queryEnv, DestReceiver *dest, QueryCompletion *qc)
@@ -1262,6 +1539,7 @@ ebr_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTre
 		switch (nodeTag(parsetree))
 		{
 			case T_DropStmt:
+				guard_extension_drop((DropStmt *) parsetree);
 				if (((DropStmt *) parsetree)->removeType == OBJECT_TRIGGER &&
 					handle_drop_trigger((DropStmt *) parsetree))
 				{
@@ -1332,6 +1610,7 @@ static HTAB *resolve_cache = NULL;
 static char *resolve_path = NULL;
 static Oid	resolve_user = InvalidOid;
 static Oid *base_schemas = NULL;
+static int	base_schemas_cap = 0;
 static int	n_base_schemas = -1;
 
 static void
@@ -1367,32 +1646,52 @@ resolve_prepare(void)
 {
 	const char *path = namespace_search_path ? namespace_search_path : "";
 
-	if (resolve_cache != NULL && resolve_path != NULL && resolve_user == GetUserId() && strcmp(path, resolve_path) == 0)
+	for (int attempt = 0; attempt < 3; attempt++)
+	{
+		if (resolve_cache != NULL && resolve_path != NULL &&
+			resolve_user == GetUserId() && strcmp(path, resolve_path) == 0)
+			return;
+		resolve_reset();
+		{
+			HASHCTL		ctl;
+
+			memset(&ctl, 0, sizeof(ctl));
+			ctl.keysize = sizeof(Oid) * 2;
+			ctl.entrysize = sizeof(ResolveEntry);
+			ctl.hcxt = TopMemoryContext;
+			resolve_cache = hash_create("pg_ebr resolve", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		}
+		resolve_path = MemoryContextStrdup(TopMemoryContext, path);
+		resolve_user = GetUserId();
+		{
+			char	   *arr = spi_value("SELECT array_to_string(ebr._base_schema_oids(), ',')", 0, NULL, NULL);
+			char	   *tok;
+			char	   *save = NULL;
+
+			/* The SPI call can run invalidation callbacks and destroy the
+			 * hash just created.  Rebuild it instead of using a NULL cache. */
+			if (resolve_cache == NULL || resolve_path == NULL)
+				continue;
+			if (base_schemas == NULL)
+			{
+				base_schemas_cap = 64;
+				base_schemas = MemoryContextAlloc(TopMemoryContext, sizeof(Oid) * base_schemas_cap);
+			}
+			n_base_schemas = 0;
+			if (arr != NULL)
+				for (tok = strtok_r(arr, ",", &save); tok != NULL; tok = strtok_r(NULL, ",", &save))
+				{
+					if (n_base_schemas == base_schemas_cap)
+					{
+						base_schemas_cap *= 2;
+						base_schemas = repalloc(base_schemas, sizeof(Oid) * base_schemas_cap);
+					}
+					base_schemas[n_base_schemas++] = (Oid) strtoul(tok, NULL, 10);
+				}
+		}
 		return;
-	resolve_reset();
-	{
-		HASHCTL		ctl;
-
-		memset(&ctl, 0, sizeof(ctl));
-		ctl.keysize = sizeof(Oid) * 2;
-		ctl.entrysize = sizeof(ResolveEntry);
-		ctl.hcxt = TopMemoryContext;
-		resolve_cache = hash_create("pg_ebr resolve", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	}
-	resolve_path = MemoryContextStrdup(TopMemoryContext, path);
-	resolve_user = GetUserId();
-	{
-		char	   *arr = spi_value("SELECT array_to_string(ebr._base_schema_oids(), ',')", 0, NULL, NULL);
-		char	   *tok;
-		char	   *save = NULL;
-
-		if (base_schemas == NULL)
-			base_schemas = MemoryContextAlloc(TopMemoryContext, sizeof(Oid) * 64);
-		n_base_schemas = 0;
-		if (arr != NULL)
-			for (tok = strtok_r(arr, ",", &save); tok != NULL && n_base_schemas < 64; tok = strtok_r(NULL, ",", &save))
-				base_schemas[n_base_schemas++] = (Oid) strtoul(tok, NULL, 10);
-	}
+	elog(ERROR, "pg_ebr: resolver changed repeatedly while being prepared");
 }
 
 static bool
@@ -1410,7 +1709,11 @@ visible_version(Oid classid, Oid objid)
 {
 	Oid			key[2] = {classid, objid};
 	bool		found;
-	ResolveEntry *e = hash_search(resolve_cache, key, HASH_ENTER, &found);
+	ResolveEntry *e;
+
+	if (resolve_cache == NULL)
+		resolve_prepare();
+	e = hash_search(resolve_cache, key, HASH_ENTER, &found);
 
 	if (!found)
 	{
@@ -1500,6 +1803,14 @@ resolve_query(Query *query)
 							errmsg("the version of view %s.%s in this edition has different columns",
 								   get_namespace_name(get_rel_namespace(rte->relid)), get_rel_name(rte->relid)),
 							errhint("Refer to it without the schema name.")));
+		/*
+		 * The parser locked the relation this reference first resolved to (the root version);
+		 * nothing holds a lock on the edition's version we are swapping in. Take the statement's
+		 * lock on it before planning and execution open it, or an assertion-enabled server trips
+		 * CheckRelationLockedByMe (and, in general, the substituted relation could be dropped from
+		 * under the statement).
+		 */
+		LockRelationOid(vis, rte->rellockmode);
 		if (rte->perminfoindex != 0)
 			getRTEPermissionInfo(query->rteperminfos, rte)->relid = vis;
 		rte->relid = vis;
@@ -1561,14 +1872,11 @@ ebr_post_parse_analyze(ParseState *pstate, Query *query, EBR_JUMBLE_CONST Jumble
 		resolve_prepare();
 		if (n_base_schemas > 0)
 			resolve_query(query);
-		if (pushed)
-		{
-			PopActiveSnapshot();
-			pushed = false;
-		}
 	}
 	PG_FINALLY();
 	{
+		if (pushed)
+			PopActiveSnapshot();
 		analyze_depth--;
 	}
 	PG_END_TRY();
@@ -1577,6 +1885,8 @@ ebr_post_parse_analyze(ParseState *pstate, Query *query, EBR_JUMBLE_CONST Jumble
 void
 _PG_init(void)
 {
+	ebr_internal_init();
+	ebr_session_init();
 	DefineCustomBoolVariable("ebr.hooks",
 							 "pg_ebr DDL routing and edition-aware resolution of schema-qualified names.",
 							 "Off: native DDL on inherited objects is refused by the event triggers instead of actualizing, and schema-qualified names mean the root edition.",

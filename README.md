@@ -138,6 +138,10 @@ bash scripts/build_and_test.sh                 # build, install, full suite, dum
 bash scripts/build_and_test.sh 30_triggers     # one test
 ```
 
+The shared test reset refuses to run outside `contrib_regression`.  For another
+deliberate disposable database, explicitly set `pg_ebr.test_reset=on` in its
+test session options; this is a test-only safeguard, not an extension setting.
+
 **Continuous integration.** `.github/workflows/ci.yml` runs on every pull request and every push to `main`. For PostgreSQL 18 and for PostgreSQL 19 it installs that version, then runs the same `scripts/build_and_test.sh`: build, install, the full suite and the dump / restore test. A failing test fails the check. A second check, "Pull request targets main", fails for a pull request whose base is another branch, because merging it would not reach `main`.
 
 | Test | Covers |
@@ -169,9 +173,10 @@ bash scripts/build_and_test.sh 30_triggers     # one test
 | `65` | Hooks: schema-qualified names follow the edition |
 | `66` | A session cannot switch triggers off through settings |
 | `67` | Cached plans and other sessions pick up a new version or a drop in their edition |
+| `68` | Security and robustness non-regression tests for the audited fixes |
 | `scripts/test_dump_restore.sh` | `pg_dump` then `pg_restore` into a new database; the restored database must behave identically |
 
-A result becomes an expected output only after review, through `scripts/accept.sh <test>`. That script refuses any result containing a failure.
+A result becomes an expected output only after review, through `scripts/accept.sh <test>`.  The script can promote reviewed changed or new outputs, but refuses raw failures, connection errors and incomplete pg_regress runs.
 
 Benchmark: `bench/trigger_dispatch.sql` (it also checks how many trigger bodies ran per row).
 
@@ -197,16 +202,17 @@ Benchmark: `bench/editioning_logic.sql` (the editioning operations themselves). 
 
 ```sh
 pg_dump -Fc -d mydb -f mydb.dump
-createdb newdb
-PGOPTIONS='-c ebr.internal=on' pg_restore -d newdb mydb.dump   # event triggers and hooks stand aside
-psql -d newdb -c 'CALL ebr.after_restore()'
+createdb --template=template0 newdb
+# ebr.internal is a superuser-only restore switch; pipeline flags are backend-private.
+PGOPTIONS='-c ebr.internal=on' pg_restore --single-transaction -d newdb mydb.dump
+PGOPTIONS='-c ebr.internal=on' psql -d newdb -c 'CALL ebr.after_restore()'
 ```
 
 ## Uninstall
 
 ```sql
-CALL ebr.prepare_uninstall();   -- keeps the default edition's triggers as plain triggers
-DROP EXTENSION pg_ebr;
+CALL ebr.prepare_uninstall();   -- required for every DROP EXTENSION pg_ebr
+DROP EXTENSION pg_ebr;          -- keeps the default edition's triggers as plain triggers
 ```
 
 ## Known limitations

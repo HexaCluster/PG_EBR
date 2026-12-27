@@ -30,6 +30,19 @@ ebr_raise(const char *sqlstate, const char *oracle, const char *hint, const char
 	StringInfoData msg;
 	va_list		ap;
 
+	/* SQLSTATE is always five uppercase alphanumeric characters.  Never read
+	 * past a caller-supplied short string while constructing the error. */
+	if (sqlstate == NULL || strlen(sqlstate) != 5)
+		sqlstate = "XX000";
+	else
+		for (int i = 0; i < 5; i++)
+			if (!((sqlstate[i] >= '0' && sqlstate[i] <= '9') ||
+				  (sqlstate[i] >= 'A' && sqlstate[i] <= 'Z')))
+			{
+				sqlstate = "XX000";
+				break;
+			}
+
 	initStringInfo(&msg);
 	for (;;)
 	{
@@ -321,34 +334,272 @@ ebr_array_arg(List *items)
  * pg_ebr's own DDL marker
  * -----------------------------------------------------------------------------------------*/
 
+/*
+ * The internal DDL marker is backend-private state.  The same-named GUC is only a
+ * superuser-controlled restore switch; an ordinary session must never be able
+ * to disable the event triggers by setting it.
+ */
+static bool internal_active = false;
+static bool internal_restore_guc = false;
+static bool internal_init_done = false;
+
+#define EBR_INTERNAL_MAX_LEVEL 64
+static bool internal_subxact_saved[EBR_INTERNAL_MAX_LEVEL];
+static int registry_write_depth = 0;
+static int registry_write_saved[EBR_INTERNAL_MAX_LEVEL];
+
+/* Values used to communicate inside the extension's own DDL pipeline.  Keep them
+ * out of the GUC namespace: a placeholder such as ebr.crossedition_kind is
+ * otherwise writable by any SQL user.  The small fixed set also makes it
+ * possible to save and restore the complete pipeline state at subxact boundaries. */
+static const char *const private_names[] = {
+	"ebr._snapshot",
+	"ebr._lifted",
+	"ebr.editioning_view",
+	"ebr._ev_done",
+	"ebr._last_version",
+	"ebr.crossedition_kind",
+	"ebr._drop_markers"
+};
+#define EBR_PRIVATE_COUNT ((int) (sizeof(private_names) / sizeof(private_names[0])))
+static char *private_values[EBR_PRIVATE_COUNT];
+static char *private_saved[EBR_INTERNAL_MAX_LEVEL][EBR_PRIVATE_COUNT];
+
+static int
+private_index(const char *name)
+{
+	for (int i = 0; i < EBR_PRIVATE_COUNT; i++)
+		if (strcmp(private_names[i], name) == 0)
+			return i;
+	return -1;
+}
+
+static void
+private_clear_values(char **values)
+{
+	for (int i = 0; i < EBR_PRIVATE_COUNT; i++)
+	{
+		if (values[i] != NULL)
+			pfree(values[i]);
+		values[i] = NULL;
+	}
+}
+
+static void
+private_save_values(int level)
+{
+	for (int i = 0; i < EBR_PRIVATE_COUNT; i++)
+		private_saved[level][i] = private_values[i] != NULL ?
+			MemoryContextStrdup(TopMemoryContext, private_values[i]) : NULL;
+}
+
+static void
+private_discard_saved(int level)
+{
+	private_clear_values(private_saved[level]);
+}
+
+static void
+private_restore_saved(int level)
+{
+	private_clear_values(private_values);
+	for (int i = 0; i < EBR_PRIVATE_COUNT; i++)
+	{
+		private_values[i] = private_saved[level][i];
+		private_saved[level][i] = NULL;
+	}
+}
+
+static void
+private_clear_all(void)
+{
+	private_clear_values(private_values);
+	for (int level = 0; level < EBR_INTERNAL_MAX_LEVEL; level++)
+		private_clear_values(private_saved[level]);
+}
+
+void
+ebr_private_set(const char *name, const char *value)
+{
+	int			i = private_index(name);
+	char	   *copy;
+
+	if (i < 0)
+		elog(ERROR, "pg_ebr: unknown backend-private value %s", name);
+	copy = value != NULL ? MemoryContextStrdup(TopMemoryContext, value) : NULL;
+	if (private_values[i] != NULL)
+		pfree(private_values[i]);
+	private_values[i] = copy;
+}
+
+const char *
+ebr_private_get(const char *name)
+{
+	int			i = private_index(name);
+
+	if (i < 0)
+		elog(ERROR, "pg_ebr: unknown backend-private value %s", name);
+	return private_values[i];
+}
+
+static bool uninstall_prepared = false;
+static bool uninstall_saved[EBR_INTERNAL_MAX_LEVEL];
+/* Consumption is deliberately not transactional: a failed DROP must not
+ * re-arm the one-shot token when its subtransaction is rolled back. */
+static uint64 uninstall_consumed_seq = 0;
+static uint64 uninstall_consumed_saved[EBR_INTERNAL_MAX_LEVEL];
+
+static void
+backend_state_fail_closed(void)
+{
+	/* Excessive nesting must not leave a privileged pipeline switch armed. */
+	internal_active = false;
+	registry_write_depth = 0;
+	ebr_set_uninstall_prepared(false);
+	private_clear_all();
+}
+
+static void
+internal_xact_callback(XactEvent event, void *arg)
+{
+	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
+		event == XACT_EVENT_PARALLEL_COMMIT || event == XACT_EVENT_PARALLEL_ABORT ||
+		event == XACT_EVENT_PREPARE)
+	{
+		internal_active = false;
+		registry_write_depth = 0;
+		private_clear_all();
+		/* A prepared statement may be followed by DROP in a new transaction.
+		 * An abort, on the other hand, must disarm the one-shot token. */
+		if (event == XACT_EVENT_ABORT || event == XACT_EVENT_PARALLEL_ABORT ||
+			event == XACT_EVENT_PREPARE)
+			ebr_set_uninstall_prepared(false);
+	}
+}
+
+static void
+internal_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
+						  SubTransactionId parentSubid, void *arg)
+{
+	int			level = GetCurrentTransactionNestLevel();
+
+	if (level <= 0 || level >= EBR_INTERNAL_MAX_LEVEL)
+	{
+		/* A start at the limit must fail closed too: otherwise the next
+		 * nested operation can inherit an armed privileged state. */
+		if (event != SUBXACT_EVENT_START_SUB || level >= EBR_INTERNAL_MAX_LEVEL)
+			backend_state_fail_closed();
+		return;
+	}
+	if (event == SUBXACT_EVENT_START_SUB)
+	{
+		internal_subxact_saved[level] = internal_active;
+		registry_write_saved[level] = registry_write_depth;
+		uninstall_saved[level] = uninstall_prepared;
+		uninstall_consumed_saved[level] = uninstall_consumed_seq;
+		private_save_values(level);
+	}
+	else if (event == SUBXACT_EVENT_COMMIT_SUB || event == SUBXACT_EVENT_ABORT_SUB)
+	{
+		internal_active = internal_subxact_saved[level];
+		registry_write_depth = registry_write_saved[level];
+		if (event == SUBXACT_EVENT_ABORT_SUB)
+		{
+			private_restore_saved(level);
+			/* Restore the token from before this subtransaction only when no
+			 * consumption happened here.  A preparation made inside the aborted
+			 * block stays disarmed; an unrelated rollback preserves an earlier
+			 * valid preparation.  Consumption and fail-closed disarmament are
+			 * irreversible, even if a later statement in the block prepared a
+			 * new token before the abort. */
+			if (uninstall_consumed_seq != uninstall_consumed_saved[level])
+				uninstall_prepared = false;
+			else
+				uninstall_prepared = uninstall_saved[level];
+		}
+		else
+			private_discard_saved(level);
+	}
+}
+
+void
+ebr_internal_init(void)
+{
+	if (internal_init_done)
+		return;
+	DefineCustomBoolVariable("ebr.internal",
+							 "pg_ebr internal DDL/restore switch (superuser only).",
+							 "Internal operations use backend-private state; this GUC is for pg_restore.",
+							 &internal_restore_guc, false, PGC_SUSET, 0, NULL, NULL, NULL);
+	RegisterXactCallback(internal_xact_callback, NULL);
+	RegisterSubXactCallback(internal_subxact_callback, NULL);
+	internal_init_done = true;
+}
+
 void
 ebr_set_internal(bool on)
 {
-	(void) set_config_option("ebr.internal", on ? "on" : "off", PGC_USERSET, PGC_S_SESSION,
-							 GUC_ACTION_LOCAL, true, 0, false);
+	internal_active = on;
 }
 
 bool
 ebr_in_internal(void)
 {
-	const char *v = GetConfigOption("ebr.internal", true, false);
-
-	return v != NULL && strcmp(v, "on") == 0;
+	return internal_active || internal_restore_guc;
 }
 
 char *
 ebr_save_internal(void)
 {
-	const char *v = GetConfigOption("ebr.internal", true, false);
-
-	return pstrdup(v ? v : "off");
+	/* Save only the backend-private marker.  The restore GUC is independent
+	 * and must not turn into a sticky internal_active flag. */
+	return pstrdup(internal_active ? "on" : "off");
 }
 
 void
 ebr_restore_internal(const char *saved)
 {
-	(void) set_config_option("ebr.internal", (saved && saved[0]) ? saved : "off", PGC_USERSET, PGC_S_SESSION,
-							 GUC_ACTION_LOCAL, true, 0, false);
+	internal_active = saved != NULL && strcmp(saved, "on") == 0;
+}
+
+void
+ebr_registry_write_on(void)
+{
+	registry_write_depth++;
+}
+
+void
+ebr_registry_write_off(void)
+{
+	if (registry_write_depth > 0)
+		registry_write_depth--;
+}
+
+bool
+ebr_registry_write_trusted(void)
+{
+	return registry_write_depth > 0;
+}
+
+void
+ebr_set_uninstall_prepared(bool prepared)
+{
+	if (prepared)
+		uninstall_prepared = true;
+	else
+	{
+		uninstall_prepared = false;
+		/* This sequence is intentionally not restored by subtransaction
+		 * callbacks.  It makes consumption and fail-closed disarmament
+		 * survive every abort in the current transaction. */
+		uninstall_consumed_seq++;
+	}
+}
+
+bool
+ebr_uninstall_prepared(void)
+{
+	return uninstall_prepared;
 }
 
 /* -------------------------------------------------------------------------------------------
@@ -480,8 +731,11 @@ ebr_default_edition(void)
 char *
 ebr_current_edition(void)
 {
-	char	   *v = ebr_qtext("SELECT l.edition_name FROM unnest(current_schemas(false)) WITH ORDINALITY p(n, i) "
-							  "JOIN ebr.layer l ON l.layer_schema = p.n ORDER BY p.i LIMIT 1", 0);
+	char	   *v = ebr_qtext("SELECT l.edition_name FROM unnest(pg_catalog.current_schemas(false)) WITH ORDINALITY p(n, i) "
+							  "JOIN ebr.layer l ON l.layer_schema = p.n "
+							  "JOIN ebr.edition e ON e.edition_name = l.edition_name "
+							  "WHERE e.usable AND ebr._can_use_edition(l.edition_name) "
+							  "ORDER BY p.i LIMIT 1", 0);
 
 	return v ? v : ebr_default_edition();
 }
@@ -625,6 +879,11 @@ ebr_layer_of(const char *schema, const char *edition)
 void
 ebr_set_local(const char *name, const char *value)
 {
+	if (strncmp(name, "ebr.", 4) == 0)
+	{
+		ebr_private_set(name, value);
+		return;
+	}
 	(void) set_config_option(name, value, superuser() ? PGC_SUSET : PGC_USERSET, PGC_S_SESSION,
 							 GUC_ACTION_LOCAL, true, 0, false);
 }

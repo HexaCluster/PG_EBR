@@ -56,6 +56,16 @@ regclass_text(Oid o)
 	return OidIsValid(o) ? DatumGetCString(DirectFunctionCall1(regclassout, ObjectIdGetDatum(o))) : NULL;
 }
 
+static char *
+function_identity(Oid function)
+{
+	char	   *args = ebr_qtext("SELECT pg_get_function_identity_arguments($1::oid)", 1, oidstr(function));
+	char	   *name = quote_qualified_identifier(get_namespace_name(get_func_namespace(function)),
+											get_func_name(function));
+
+	return psprintf("%s(%s)", name, S(args));
+}
+
 static bool
 streq(const char *a, const char *b)
 {
@@ -143,7 +153,7 @@ dispatch_call_len(const char *s)
 static char *
 versioned_triggerdef(Oid trigger, const char *physical, const char *version)
 {
-	char	  **r = ebr_qrow("SELECT pg_get_triggerdef(tg.oid), tg.tgname FROM pg_trigger tg WHERE tg.oid = $1::oid", 1, oidstr(trigger));
+	char	  **r = ebr_qrow("SELECT pg_get_triggerdef(tg.oid), tg.tgname FROM pg_catalog.pg_trigger tg WHERE tg.oid = $1::oid", 1, oidstr(trigger));
 	char	   *def, *name, *prefix, *rest, *tail;
 	const char *head;
 	int			each, exec, when;
@@ -210,11 +220,35 @@ versioned_triggerdef(Oid trigger, const char *physical, const char *version)
  * Trigger versions
  * -----------------------------------------------------------------------------------------*/
 
-/* Pin a crossedition trigger function to its edition (SECURITY DEFINER, called through SQL). */
+/* Pin a crossedition trigger function to its edition.  The SQL entry point is
+ * revoked; internal callers invoke the C routine directly with the caller's
+ * privileges, so no definer-rights escalation is needed. */
 static void
 pin_crossedition_function(Oid function, const char *edition, const char *kind, const char *schema)
 {
-	ebr_qexec("SELECT ebr._pin_crossedition_function($1::oid, $2, $3, $4::name)", 4, oidstr(function), edition, kind, schema);
+	Name		schema_name = (Name) palloc0(NAMEDATALEN);
+
+	namestrcpy(schema_name, schema);
+	(void) DirectFunctionCall4(ebr_pin_crossedition_function,
+							   ObjectIdGetDatum(function), CStringGetTextDatum(edition),
+							   CStringGetTextDatum(kind), NameGetDatum(schema_name));
+}
+
+/* The fmgr hook identifies a function, not a physical trigger.  A function
+ * shared by different contexts would therefore get an ambiguous dispatch
+ * context; reject that reuse when the new version is registered. */
+static void
+check_crossedition_function_context(Oid function, const char *edition, const char *kind, const char *schema,
+									Oid table, const char *logical)
+{
+	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version tv"
+					 " JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
+					 " WHERE tg.tgfoid = $1::oid AND NOT tv.nonexistent"
+					 "   AND (tv.kind <> $2 OR tv.edition_name <> $3 OR tv.schema_name <> $4::name)"
+					 "   AND NOT (tv.table_oid = $5::oid AND tv.trigger_name = $6::name AND tv.edition_name = $3))",
+					 6, oidstr(function), kind, edition, schema, oidstr(table), logical))
+		ebr_raise("42710", NULL, "Use a distinct trigger function for each edition, direction and schema.",
+				  "crossedition trigger function %s is already used in another context", function_identity(function));
 }
 
 /* Make physical trigger p_trigger the p_kind version of its logical trigger in p_edition. */
@@ -223,7 +257,7 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 {
 	char	   *prev = ebr_save_internal();
 	char	  **t = ebr_qrow("SELECT tg.tgname, tg.tgrelid::text, c.relname, c.relkind::text, n.nspname, tg.tgenabled::text, tg.tgfoid::text"
-							 " FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace"
+							 " FROM pg_catalog.pg_trigger tg JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
 							 " WHERE tg.oid = $1::oid", 1, oidstr(trigger));
 	char	   *tgname, *tgrelid, *relname, *relkind, *nspname, *tgenabled, *tgfoid;
 	const char *logical;
@@ -235,6 +269,13 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 
 	if (t == NULL)
 		elog(ERROR, "pg_ebr: trigger %u not found", trigger);
+	/* Check ownership before publishing a new registry row.  Otherwise an
+	 * invalidation can load the not-yet-authorized row and mask the intended
+	 * permission error (or expose an ambiguous dispatch context). */
+	if (!streq(kind, "regular") && !superuser() &&
+		!ebr_qbool("SELECT pg_has_role($1::oid, p.proowner, 'MEMBER') FROM pg_catalog.pg_proc p WHERE p.oid = $2::oid",
+				   2, oidstr(GetUserId()), oidstr((Oid) strtoul(t[6], NULL, 10))))
+		ebr_raise("42501", NULL, NULL, "permission denied to pin this crossedition trigger function");
 	tgname = t[0];
 	tgrelid = t[1];
 	relname = t[2];
@@ -246,9 +287,13 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 	table = regclass_text((Oid) strtoul(tgrelid, NULL, 10));
 	if (!streq(kind, "regular") && !(streq(relkind, "r") || streq(relkind, "p")))
 		ebr_raise("42809", "ORA-42306", NULL, "crossedition triggers can only be defined on tables");
+	ebr_registry_write_on();
 	existing = ebr_qrow("SELECT nonexistent::text, physical_name FROM ebr.trigger_version"
 						" WHERE table_oid = $1::oid::regclass AND trigger_name = $2::name AND edition_name = $3",
 						3, tgrelid, logical, edition);
+	if (!streq(kind, "regular"))
+		check_crossedition_function_context((Oid) strtoul(tgfoid, NULL, 10), edition, kind, nspname,
+										(Oid) strtoul(tgrelid, NULL, 10), logical);
 	if (existing != NULL && streq(existing[0], "false"))
 	{
 		if (!replace)
@@ -262,7 +307,7 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 	id = ebr_qtext("INSERT INTO ebr.trigger_version (table_oid, schema_name, table_name, trigger_name, edition_name, kind, physical_name)"
 				   " VALUES ($1::oid::regclass, $2, $3, $4, $5, $6, $7)"
 				   " ON CONFLICT (table_oid, trigger_name, edition_name)"
-				   " DO UPDATE SET kind = excluded.kind, physical_name = excluded.physical_name, nonexistent = false"
+				   " DO UPDATE SET kind = excluded.kind, physical_name = excluded.physical_name, nonexistent = false, ev_view_name = NULL"
 				   " RETURNING version_id", 7, tgrelid, nspname, relname, logical, edition, kind, physical);
 	def = versioned_triggerdef(trigger, physical, id);
 	internal_on();
@@ -273,10 +318,13 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 						   streq(tgenabled, "D") ? "DISABLE" : streq(tgenabled, "R") ? "ENABLE REPLICA" : "ENABLE ALWAYS",
 						   qi(physical)), 0);
 	ebr_restore_internal(prev);
-	ebr_qexec("UPDATE ebr.trigger_version SET trigger_oid = (SELECT oid FROM pg_trigger WHERE tgrelid = $1::oid AND tgname = $2::name)"
+	ebr_qexec("UPDATE ebr.trigger_version SET trigger_oid = (SELECT oid FROM pg_catalog.pg_trigger WHERE tgrelid = $1::oid AND tgname = $2::name)"
 			  " WHERE version_id = $3::integer", 3, tgrelid, physical, id);
 	if (!streq(kind, "regular"))
+	{
 		pin_crossedition_function((Oid) strtoul(tgfoid, NULL, 10), edition, kind, nspname);
+	}
+	ebr_registry_write_off();
 	ebr_set_local("ebr._last_version", id);
 	return id;
 }
@@ -284,7 +332,7 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 static bool
 table_has_editioned_triggers(Oid table)
 {
-	return ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
+	return ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
 					 " JOIN ebr.enabled_schema s ON s.schema_name = n.nspname"
 					 " WHERE c.oid = $1::oid AND c.relkind IN ('r', 'p', 'f') AND 'trigger' = ANY (s.editionable_types))",
 					 1, oidstr(table));
@@ -311,12 +359,14 @@ forget_version(const char *version)
 	char	  **v = ebr_qrow("SELECT kind, table_oid::oid::text, trigger_name, edition_name FROM ebr.trigger_version"
 							 " WHERE version_id = $1::integer", 1, version);
 
+	ebr_registry_write_on();
 	/* crossedition triggers always leave a NON-EXISTENT row (E12 step 12) */
 	if (v != NULL && (!streq(v[0], "regular") || ancestor_trigger_visible(v[1], v[2], v[3])))
 		ebr_qexec("UPDATE ebr.trigger_version SET nonexistent = true, physical_name = NULL, trigger_oid = NULL"
 				  " WHERE version_id = $1::integer", 1, version);
 	else
 		ebr_qexec("DELETE FROM ebr.trigger_version WHERE version_id = $1::integer", 1, version);
+	ebr_registry_write_off();
 }
 
 /* Copy a regular trigger version so that it runs the new version of its function. In place
@@ -326,16 +376,22 @@ rebind_trigger(const char *version, const char *edition, const char *render_edit
 {
 	char	   *prev = ebr_save_internal();
 	char	  **v = ebr_qrow("SELECT version_id::text, edition_name, physical_name, trigger_name, schema_name, table_name,"
-							 " table_oid::oid::text, trigger_oid::text FROM ebr.trigger_version WHERE version_id = $1::integer",
+							 " table_oid::oid::text, trigger_oid::text, ev_view_name::text FROM ebr.trigger_version WHERE version_id = $1::integer",
 							 1, version);
 	char	   *prev_path;
 	char	   *id;
 	char	   *physical;
 	char	   *def;
+	char	   *tgenabled;
+	char	   *ev_name;
 	bool		in_place;
 
 	if (v == NULL)
 		elog(ERROR, "pg_ebr: trigger version %s not found", S(version));
+	ev_name = v[8];
+	tgenabled = v[7] != NULL ?
+		ebr_qtext("SELECT tgenabled::text FROM pg_catalog.pg_trigger WHERE oid = $1::oid", 1, v[7]) : NULL;
+	ebr_registry_write_on();
 	in_place = streq(v[1], edition);
 	prev_path = ebr_push_path(render_edition, v[4]);
 	if (in_place)
@@ -346,11 +402,11 @@ rebind_trigger(const char *version, const char *edition, const char *render_edit
 	else
 	{
 		physical = physical_trigger_name(v[3], edition, "regular");
-		id = ebr_qtext("INSERT INTO ebr.trigger_version (table_oid, schema_name, table_name, trigger_name, edition_name, kind, physical_name)"
-					   " VALUES ($1::oid::regclass, $2, $3, $4, $5, 'regular', $6)"
+		id = ebr_qtext("INSERT INTO ebr.trigger_version (table_oid, schema_name, table_name, trigger_name, edition_name, kind, physical_name, ev_view_name)"
+					   " VALUES ($1::oid::regclass, $2, $3, $4, $5, 'regular', $6, $7::name)"
 					   " ON CONFLICT (table_oid, trigger_name, edition_name)"
-					   " DO UPDATE SET physical_name = excluded.physical_name, nonexistent = false"
-					   " RETURNING version_id", 6, v[6], v[4], v[5], v[3], edition, physical);
+					   " DO UPDATE SET physical_name = excluded.physical_name, nonexistent = false, ev_view_name = excluded.ev_view_name"
+					   " RETURNING version_id", 7, v[6], v[4], v[5], v[3], edition, physical, ev_name);
 	}
 	def = versioned_triggerdef((Oid) strtoul(S(v[7]), NULL, 10), physical, id);
 	ebr_pop_path(prev_path);
@@ -360,9 +416,14 @@ rebind_trigger(const char *version, const char *edition, const char *render_edit
 	prev_path = ebr_push_path(edition, v[4]);
 	ebr_exec(def, 0);
 	ebr_pop_path(prev_path);
+	if (tgenabled != NULL && !streq(tgenabled, "O"))
+		ebr_exec(psprintf("ALTER TABLE %s %s TRIGGER %s", regclass_text((Oid) strtoul(v[6], NULL, 10)),
+						  streq(tgenabled, "D") ? "DISABLE" : streq(tgenabled, "R") ? "ENABLE REPLICA" : "ENABLE ALWAYS",
+						  qi(physical)), 0);
 	ebr_restore_internal(prev);
-	ebr_qexec("UPDATE ebr.trigger_version SET trigger_oid = (SELECT oid FROM pg_trigger WHERE tgrelid = $1::oid AND tgname = $2::name)"
+	ebr_qexec("UPDATE ebr.trigger_version SET trigger_oid = (SELECT oid FROM pg_catalog.pg_trigger WHERE tgrelid = $1::oid AND tgname = $2::name)"
 			  " WHERE version_id = $3::integer", 3, v[6], physical, id);
+	ebr_registry_write_off();
 }
 
 /* The version of (table, trigger) the current edition sees: version_id, edition, physical name,
@@ -413,7 +474,8 @@ ebr_versioned_triggerdef_sql(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(v));
 }
 
-/* Crossedition trigger bodies run in the trigger's edition (R-27); SECURITY DEFINER. */
+/* Crossedition trigger bodies run in the trigger's edition (R-27).
+ * Only the function owner (or a superuser) may change its global settings. */
 PG_FUNCTION_INFO_V1(ebr_pin_crossedition_function);
 Datum
 ebr_pin_crossedition_function(PG_FUNCTION_ARGS)
@@ -422,16 +484,29 @@ ebr_pin_crossedition_function(PG_FUNCTION_ARGS)
 	char	   *edition = TEXT_ARG_OR_NULL(1);
 	char	   *kind = TEXT_ARG_OR_NULL(2);
 	char	   *schema = NAME_ARG_OR_NULL(3);
+	Oid			caller = GetUserId();
 	char	   *prev = ebr_save_internal();
+	char	   *function_name;
 
-	if (!ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version tv JOIN pg_trigger tg ON tg.oid = tv.trigger_oid"
+	if (!superuser() &&
+		!ebr_qbool("SELECT pg_has_role($1::oid, p.proowner, 'MEMBER') FROM pg_catalog.pg_proc p WHERE p.oid = $2::oid",
+				   2, oidstr(caller), oidstr(function)))
+		ebr_raise("42501", NULL, NULL, "permission denied to pin this crossedition trigger function");
+	if (!ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version tv"
+				   " JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
+				   " JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid"
+				   " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
+				   " JOIN pg_catalog.pg_proc p ON p.oid = tg.tgfoid"
 				   " WHERE tg.tgfoid = $1::oid AND tv.kind = $2 AND tv.edition_name = $3"
-				   "   AND tv.schema_name = $4::name AND NOT tv.nonexistent)", 4, oidstr(function), kind, edition, schema))
-		ebr_raise("42501", NULL, NULL, "no crossedition trigger version uses this function with this edition and kind");
+				   "   AND tv.schema_name = $4::name AND NOT tv.nonexistent"
+				   "   AND tv.table_oid = tg.tgrelid AND tv.physical_name = tg.tgname"
+				   "   AND n.nspname = tv.schema_name)",
+				   4, oidstr(function), kind, edition, schema))
+		ebr_raise("42501", NULL, NULL, "permission denied to pin this crossedition trigger function");
+	function_name = function_identity(function);
 	internal_on();
 	ebr_exec(psprintf("ALTER FUNCTION %s SET search_path TO %s",
-					   DatumGetCString(DirectFunctionCall1(regprocedureout, ObjectIdGetDatum(function))),
-					   ebr_build_path(edition, schema, ebr_path_tail())), 0);
+					   function_name, ebr_build_path(edition, schema, ebr_path_tail())), 0);
 	ebr_restore_internal(prev);
 	PG_RETURN_VOID();
 }
@@ -454,8 +529,13 @@ ebr_repin_crossedition(PG_FUNCTION_ARGS)
 	Oid			function = OID_ARG(0);
 	ListCell   *lc;
 
+	if (ebr_qbool("SELECT count(DISTINCT (tv.kind, tv.edition_name, tv.schema_name)) > 1"
+				  " FROM ebr.trigger_version tv JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
+				  " WHERE tg.tgfoid = $1::oid AND tv.kind <> 'regular' AND NOT tv.nonexistent", 1, oidstr(function)))
+		ebr_raise("55000", NULL, "Use a distinct trigger function for each edition, direction and schema.",
+				  "crossedition trigger function %s has conflicting trigger contexts", function_identity(function));
 	foreach(lc, ebr_qrows("SELECT DISTINCT tv.edition_name, tv.kind, tv.schema_name::text"
-						  " FROM ebr.trigger_version tv JOIN pg_trigger tg ON tg.oid = tv.trigger_oid"
+						  " FROM ebr.trigger_version tv JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
 						  " WHERE tg.tgfoid = $1::oid AND tv.kind <> 'regular'", 1, oidstr(function)))
 	{
 		char	  **v = (char **) lfirst(lc);
@@ -478,9 +558,9 @@ ebr_on_trigger_ddl(PG_FUNCTION_ARGS)
 {
 	char	   *tag = TEXT_ARG_OR_NULL(0);
 	Oid			trigger = OID_ARG(1);
-	const char *k = GetConfigOption("ebr.crossedition_kind", true, false);
+	const char *k = ebr_private_get("ebr.crossedition_kind");
 	const char *kind = (k != NULL && k[0] != '\0') ? k : "regular";
-	char	  **t = ebr_qrow("SELECT tgname, tgrelid::text, tgisinternal::text, tgtype::text FROM pg_trigger WHERE oid = $1::oid",
+	char	  **t = ebr_qrow("SELECT tgname, tgrelid::text, tgisinternal::text, tgtype::text FROM pg_catalog.pg_trigger WHERE oid = $1::oid",
 							 1, oidstr(trigger));
 	bool		replace;
 
@@ -558,6 +638,7 @@ ebr_drop_trigger(PG_FUNCTION_ARGS)
 	if (v == NULL || streq(v[3], "true"))
 		ebr_raise("42704", "ORA-04080", NULL, "trigger \"%s\" for table \"%s\" does not exist in edition %s",
 				  S(trigger), S(regclass_text(table)), cur);
+	ebr_registry_write_on();
 	if (streq(v[1], cur))
 	{
 		internal_on();
@@ -569,6 +650,7 @@ ebr_drop_trigger(PG_FUNCTION_ARGS)
 		ebr_qexec("INSERT INTO ebr.trigger_version (table_oid, schema_name, table_name, trigger_name, edition_name, kind, nonexistent)"
 				  " SELECT table_oid, schema_name, table_name, trigger_name, $2, 'regular', true"
 				  " FROM ebr.trigger_version WHERE version_id = $1::integer", 2, v[0], cur);
+	ebr_registry_write_off();
 	PG_RETURN_VOID();
 }
 
@@ -623,7 +705,7 @@ ebr_after_enable(PG_FUNCTION_ARGS)
 
 	if (!ebr_qbool("SELECT 'trigger' = ANY (editionable_types) FROM ebr.enabled_schema WHERE schema_name = $1::name", 1, schema))
 		PG_RETURN_VOID();
-	foreach(lc, ebr_qlist("SELECT tg.oid::text FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid"
+	foreach(lc, ebr_qlist("SELECT tg.oid::text FROM pg_catalog.pg_trigger tg JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid"
 						  " WHERE c.relnamespace = $1::text::regnamespace AND c.relkind IN ('r', 'p', 'f') AND NOT tg.tgisinternal"
 						  " ORDER BY tg.oid", 1, schema))
 		(void) version_trigger((Oid) strtoul((char *) lfirst(lc), NULL, 10), root, "regular", false, NULL);
@@ -638,9 +720,10 @@ ebr_before_drop_edition(PG_FUNCTION_ARGS)
 	char	   *prev = ebr_save_internal();
 	ListCell   *lc;
 
+	ebr_registry_write_on();
 	internal_on();
 	foreach(lc, ebr_qrows("SELECT tv.physical_name, tv.table_oid::text FROM ebr.trigger_version tv"
-						  " JOIN pg_trigger tg ON tg.oid = tv.trigger_oid WHERE tv.edition_name = $1", 1, edition))
+						  " JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid WHERE tv.edition_name = $1", 1, edition))
 	{
 		char	  **v = (char **) lfirst(lc);
 
@@ -648,6 +731,7 @@ ebr_before_drop_edition(PG_FUNCTION_ARGS)
 	}
 	ebr_restore_internal(prev);
 	ebr_qexec("DELETE FROM ebr.trigger_version WHERE edition_name = $1", 1, edition);
+	ebr_registry_write_off();
 	PG_RETURN_VOID();
 }
 
@@ -660,7 +744,7 @@ static Oid
 validate_editioning_view(Oid view)
 {
 	char	   *v = oidstr(view);
-	char	   *rule = ebr_qtext("SELECT oid::text FROM pg_rewrite WHERE ev_class = $1::oid AND rulename = '_RETURN'", 1, v);
+	char	   *rule = ebr_qtext("SELECT oid::text FROM pg_catalog.pg_rewrite WHERE ev_class = $1::oid AND rulename = '_RETURN'", 1, v);
 	char	   *def = ebr_qtext("SELECT regexp_replace(pg_get_viewdef($1::oid), $2, ' ', 'g')", 2, v, "\\s+");
 	char	   *name = regclass_text(view);
 	char	   *schema;
@@ -672,34 +756,34 @@ validate_editioning_view(Oid view)
 	(void) ebr_layer_info(ebr_obj_namespace(RelationRelationId, view), &schema, &edition);
 	if (schema == NULL)
 		ebr_raise("42P17", "ORA-42314", NULL, "editioning view %s: schema is not enabled for editions", name);
-	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_depend WHERE classid = 'pg_rewrite'::regclass AND objid = $1::oid"
+	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_depend WHERE classid = 'pg_rewrite'::regclass AND objid = $1::oid"
 				  " AND deptype = 'n' AND refclassid <> 'pg_class'::regclass)", 1, rule))
 		ebr_raise("42P17", "ORA-42307", NULL, "editioning view %s: columns may only refer to base table columns", name);
-	tables = ebr_qlist("SELECT DISTINCT refobjid::text FROM pg_depend"
+	tables = ebr_qlist("SELECT DISTINCT refobjid::text FROM pg_catalog.pg_depend"
 					   " WHERE classid = 'pg_rewrite'::regclass AND objid = $1::oid AND deptype = 'n'"
 					   "   AND refclassid = 'pg_class'::regclass AND refobjid <> $2::oid", 2, rule, v);
 	if (list_length(tables) != 1)
 		ebr_raise("42P17", "ORA-42307", NULL, "editioning view %s must be a projection of exactly one table", name);
 	table = (char *) linitial(tables);
-	if (!ebr_qbool("SELECT relkind IN ('r', 'p') FROM pg_class WHERE oid = $1::oid", 1, table))
+	if (!ebr_qbool("SELECT relkind IN ('r', 'p') FROM pg_catalog.pg_class WHERE oid = $1::oid", 1, table))
 		ebr_raise("42P17", "ORA-01702", NULL, "editioning view %s: %s must be a table", name,
 				  regclass_text((Oid) strtoul(table, NULL, 10)));
-	if (!ebr_qbool("SELECT relnamespace::regnamespace::name = $2::name FROM pg_class WHERE oid = $1::oid", 2, table, schema))
+	if (!ebr_qbool("SELECT relnamespace::regnamespace::name = $2::name FROM pg_catalog.pg_class WHERE oid = $1::oid", 2, table, schema))
 		ebr_raise("42P17", "ORA-42304", NULL, "editioning view %s: base table and view must belong to the same schema", name);
 	/* a projection: SELECT <columns> FROM <table> [alias], nothing else */
 	if (ebr_qbool("SELECT d ~* $2 OR d ~* $3"
 				  "  OR substr(d, length(d) - position(reverse(' FROM ') IN reverse(d)) - 4) !~ $4"
-				  "  OR EXISTS (SELECT 1 FROM pg_class WHERE oid = $5::oid AND array_to_string(reloptions, ',') LIKE '%check_option%')"
+				  "  OR EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE oid = $5::oid AND array_to_string(reloptions, ',') LIKE '%check_option%')"
 				  " FROM (SELECT $1 AS d) x", 5, def,
 				  "(^| )(WHERE|GROUP BY|HAVING|ORDER BY|LIMIT|OFFSET|FETCH|UNION|INTERSECT|EXCEPT|WINDOW)( |$)",
 				  "^ ?SELECT DISTINCT", "^ FROM [A-Za-z0-9_$.\"]+( [A-Za-z0-9_$\"]+)?;?$", v))
 		ebr_raise("42P17", "ORA-03048", NULL,
 				  "editioning view %s must be a plain projection of its table (no WHERE, DISTINCT, JOIN, grouping, set operation or CHECK OPTION)", name);
-	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = $1::oid AND attnum > 0 AND NOT attisdropped"
+	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid = $1::oid AND attnum > 0 AND NOT attisdropped"
 				  " AND NOT pg_column_is_updatable($1::oid::regclass, attnum, false))", 1, v))
 		ebr_raise("42P17", "ORA-42307", NULL, "editioning view %s: columns may only refer to base table columns", name);
-	if (!ebr_qbool("SELECT (SELECT count(*) FROM pg_attribute WHERE attrelid = $1::oid AND attnum > 0 AND NOT attisdropped)"
-				   " = (SELECT count(DISTINCT refobjsubid) FROM pg_depend"
+	if (!ebr_qbool("SELECT (SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = $1::oid AND attnum > 0 AND NOT attisdropped)"
+				   " = (SELECT count(DISTINCT refobjsubid) FROM pg_catalog.pg_depend"
 				   "    WHERE classid = 'pg_rewrite'::regclass AND objid = $2::oid AND refobjid = $3::oid AND refobjsubid > 0)",
 				   3, v, rule, table))
 		ebr_raise("42P17", "ORA-42303", NULL, "editioning view %s: duplicate column reference", name);
@@ -719,11 +803,62 @@ set_read_only_trigger(Oid view, bool on)
 	char	   *name = regclass_text(view);
 
 	internal_on();
-	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = $1::oid AND tgname = 'ebr_read_only')", 1, oidstr(view)))
+	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = $1::oid AND tgname = 'ebr_read_only')", 1, oidstr(view)))
 		ebr_exec(psprintf("DROP TRIGGER ebr_read_only ON %s", name), 0);
 	if (on)
 		ebr_exec(psprintf("CREATE TRIGGER ebr_read_only INSTEAD OF INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION ebr._read_only_view()", name), 0);
 	ebr_restore_internal(prev);
+}
+
+static void
+sync_ev_view_name(Oid view)
+{
+	/* Keep the name used by row-trigger dispatch in sync with the view's
+	 * current identity, including ALTER VIEW ... RENAME. */
+	ebr_qexec("WITH ev AS (UPDATE ebr.editioning_view"
+			  " SET view_name = (SELECT relname FROM pg_catalog.pg_class WHERE oid = $1::oid)"
+			  " WHERE view_oid = $1::oid RETURNING table_oid, edition_name, view_name)"
+			  " UPDATE ebr.trigger_version tv SET ev_view_name = ev.view_name FROM ev"
+			  " WHERE tv.table_oid = ev.table_oid AND tv.edition_name = ev.edition_name"
+			  "   AND tv.ev_view_name IS NOT NULL", 1, oidstr(view));
+}
+
+/* Remove row triggers whose editioning view is being unregistered.  Their
+ * wrapper cannot survive as an ordinary trigger: the view's column mapping and
+ * TG metadata no longer exist.  Drop the physical triggers and their registry
+ * rows explicitly instead of leaving a broken wrapper behind. */
+void
+ebr_drop_ev_triggers_for_view(Oid view)
+{
+	List	   *rows = ebr_qrows("SELECT tv.version_id::text, tv.physical_name, tv.table_oid::oid::text, tv.trigger_oid::text,"
+								 " tv.trigger_name, ev.view_name"
+								 " FROM ebr.trigger_version tv JOIN ebr.editioning_view ev"
+								 " ON ev.table_oid = tv.table_oid AND ev.edition_name = tv.edition_name"
+								 " WHERE ev.view_oid = $1::oid AND tv.ev_view_name IS NOT NULL", 1, oidstr(view));
+	ListCell   *lc;
+	char	   *prev = ebr_save_internal();
+
+	ebr_registry_write_on();
+	foreach(lc, rows)
+	{
+		char	  **r = (char **) lfirst(lc);
+		Oid			table = (Oid) strtoul(r[2], NULL, 10);
+		Oid			trigger = r[3] != NULL ? (Oid) strtoul(r[3], NULL, 10) : InvalidOid;
+		char	   *nsp = OidIsValid(table) ? get_namespace_name(get_rel_namespace(table)) : NULL;
+		char	   *relname = OidIsValid(table) ? get_rel_name(table) : NULL;
+
+		if (nsp != NULL && relname != NULL && OidIsValid(trigger) &&
+			ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE oid = $1::oid)", 1, oidstr(trigger)))
+		{
+			ebr_set_internal(true);
+			ebr_exec(psprintf("DROP TRIGGER %s ON %s", qi(r[1]),
+							  quote_qualified_identifier(nsp, relname)), 0);
+			ebr_restore_internal(prev);
+			ereport(NOTICE, (errmsg_internal("pg_ebr: row trigger %s on editioning view %s removed", S(r[4]), S(r[5]))));
+		}
+		ebr_qexec("DELETE FROM ebr.trigger_version WHERE version_id = $1::integer", 1, r[0]);
+	}
+	ebr_registry_write_off();
 }
 
 static void
@@ -734,12 +869,15 @@ register_editioning_view(Oid view, bool read_only)
 	char	   *edition;
 
 	(void) ebr_layer_info(ebr_obj_namespace(RelationRelationId, view), &schema, &edition);
+	ebr_registry_write_on();
 	ebr_qexec("INSERT INTO ebr.editioning_view (view_oid, schema_name, view_name, table_oid, edition_name, read_only)"
-			  " VALUES ($1::oid::regclass, $2, (SELECT relname FROM pg_class WHERE oid = $1::oid), $3::oid::regclass, $4, $5::boolean)"
+			  " VALUES ($1::oid::regclass, $2, (SELECT relname FROM pg_catalog.pg_class WHERE oid = $1::oid), $3::oid::regclass, $4, $5::boolean)"
 			  " ON CONFLICT (view_oid) DO UPDATE SET table_oid = excluded.table_oid, view_name = excluded.view_name",
 			  5, oidstr(view), schema, oidstr(table), edition, read_only ? "true" : "false");
 	if (read_only)
 		set_read_only_trigger(view, true);
+	sync_ev_view_name(view);
+	ebr_registry_write_off();
 }
 
 PG_FUNCTION_INFO_V1(ebr_validate_editioning_view_sql);
@@ -771,7 +909,7 @@ ebr_create_editioning_view(PG_FUNCTION_ARGS)
 	ebr_set_local("ebr._ev_done", "");
 	ebr_exec(ddl, 0);
 	ebr_set_local("ebr.editioning_view", "");
-	done = GetConfigOption("ebr._ev_done", true, false);
+	done = ebr_private_get("ebr._ev_done");
 	if (done != NULL && done[0] == '\0')
 		ebr_raise("42P17", "ORA-42314", NULL, "the statement did not create an editioning view in an edition layer");
 	PG_RETURN_VOID();
@@ -817,9 +955,11 @@ ebr_set_editioning_view_read_only(PG_FUNCTION_ARGS)
 	if (!streq(edition, cur))
 		ebr_raise("55000", NULL, psprintf("Actualize it first: CALL ebr.actualize('view', %s).", quote_literal_cstr(S(view))),
 				  "editioning view %s is inherited from edition %s", S(view), edition);
+	ebr_registry_write_on();
 	set_read_only_trigger((Oid) strtoul(oid, NULL, 10), read_only);
 	ebr_qexec("UPDATE ebr.editioning_view SET read_only = $2::boolean WHERE view_oid = $1::oid::regclass", 2, oid,
 			  read_only ? "true" : "false");
+	ebr_registry_write_off();
 	PG_RETURN_VOID();
 }
 
@@ -831,21 +971,29 @@ ebr_on_view_ddl(PG_FUNCTION_ARGS)
 {
 	Oid			view = OID_ARG(0);
 	bool		replaced = !PG_ARGISNULL(1) && PG_GETARG_BOOL(1);
-	const char *flag = GetConfigOption("ebr.editioning_view", true, false);
+	const char *flag = ebr_private_get("ebr.editioning_view");
 
+	ebr_registry_write_on();
 	if (flag != NULL && strcmp(flag, "on") == 0)
 	{
 		register_editioning_view(view, ebr_qbool("SELECT coalesce((SELECT read_only FROM ebr.editioning_view"
 												 " WHERE view_oid = $1::oid::regclass), false)", 1, oidstr(view)));
 		ebr_set_local("ebr._ev_done", "yes");
 	}
-	else if (replaced && ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.editioning_view WHERE view_oid = $1::oid::regclass)",
-								   1, oidstr(view)))
+	else if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.editioning_view WHERE view_oid = $1::oid::regclass)",
+					   1, oidstr(view)))
 	{
-		/* an ordinary CREATE OR REPLACE VIEW turns an editioning view into an ordinary one (E08) */
-		set_read_only_trigger(view, false);
-		ebr_qexec("DELETE FROM ebr.editioning_view WHERE view_oid = $1::oid::regclass", 1, oidstr(view));
+		if (replaced)
+		{
+			/* an ordinary CREATE OR REPLACE VIEW turns an editioning view into an ordinary one (E08) */
+			ebr_drop_ev_triggers_for_view(view);
+			set_read_only_trigger(view, false);
+			ebr_qexec("DELETE FROM ebr.editioning_view WHERE view_oid = $1::oid::regclass", 1, oidstr(view));
+		}
+		else
+			sync_ev_view_name(view);
 	}
+	ebr_registry_write_off();
 	PG_RETURN_VOID();
 }
 
@@ -873,7 +1021,7 @@ ebr_create_crossedition_trigger(PG_FUNCTION_ARGS)
 	ebr_set_local("ebr._last_version", "");
 	ebr_exec(ddl, 0);
 	ebr_set_local("ebr.crossedition_kind", "");
-	id = GetConfigOption("ebr._last_version", true, false);
+	id = (char *) ebr_private_get("ebr._last_version");
 	if (id == NULL || id[0] == '\0')
 		ebr_raise("42809", "ORA-42306", NULL, "crossedition triggers can only be defined on tables of a schema enabled for editions");
 	if (disabled)
@@ -899,33 +1047,58 @@ ebr_apply_crossedition_trigger(PG_FUNCTION_ARGS)
 	bool		atomic = !(fcinfo->context && IsA(fcinfo->context, CallContext) && !castNode(CallContext, fcinfo->context)->atomic);
 	Oid			table = OID_ARG(0);
 	char	   *trigger = NAME_ARG_OR_NULL(1);
-	char	   *batch = PG_ARGISNULL(2) ? NULL : psprintf("%d", PG_GETARG_INT32(2));
+	int32		batch_size = PG_ARGISNULL(2) ? 0 : PG_GETARG_INT32(2);
+	char	   *batch = NULL;
 	char	   *cur = ebr_current_edition();
 	char	   *version;
 	char	   *last = NULL;
 	int64		total = 0;
+	MemoryContext caller = CurrentMemoryContext;
+
+	if (!PG_ARGISNULL(2) && batch_size <= 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("batch_size must be greater than zero")));
+	if (batch_size > 0)
+		batch = psprintf("%d", batch_size);
+	if (batch != NULL && atomic)
+		ereport(ERROR,
+				(errcode(ERRCODE_ACTIVE_SQL_TRANSACTION),
+				 errmsg("batched crossedition apply requires a non-atomic CALL")));
 
 	version = ebr_qtext("SELECT t.version_id::text FROM ebr.trigger_version t"
-						" LEFT JOIN unnest(ebr._descendants($3)) WITH ORDINALITY d(ed, i) ON d.ed = t.edition_name"
+						" JOIN unnest(ebr._descendants($3)) WITH ORDINALITY d(ed, i) ON d.ed = t.edition_name"
 						" WHERE t.table_oid = $1::oid::regclass AND t.trigger_name = $2::name AND t.kind = 'forward' AND NOT t.nonexistent"
 						" ORDER BY d.i NULLS LAST LIMIT 1", 3, OidIsValid(table) ? psprintf("%u", table) : NULL, trigger, cur);
 	if (version == NULL)
 		ebr_raise("42704", "ORA-04080", NULL, "forward crossedition trigger \"%s\" for table %s does not exist",
 				  S(trigger), S(regclass_text(table)));
-	/* apply mode is held by the C function while it runs its own UPDATE (R-29) */
-	if (SPI_connect_ext(atomic ? 0 : SPI_OPT_NONATOMIC) != SPI_OK_CONNECT)
-		elog(ERROR, "pg_ebr: SPI_connect failed");
+	/* Copy the values used after the loop into the caller's context before
+	 * connecting: pstrdup while connected would allocate in the SPI procedure
+	 * context, which SPI_finish frees before the trailing NOTICE. */
 	version = pstrdup(version);
 	trigger = pstrdup(S(trigger));
 	batch = batch ? pstrdup(batch) : NULL;
+	/* apply mode is held by the C function while it runs its own UPDATE (R-29) */
+	if (SPI_connect_ext(atomic ? 0 : SPI_OPT_NONATOMIC) != SPI_OK_CONNECT)
+		elog(ERROR, "pg_ebr: SPI_connect failed");
 	for (;;)
 	{
-		char	  **r = ebr_qrow("SELECT r[1], r[2] FROM ebr._apply_forward($1::integer, $2::integer, $3) r", 3, version, batch, last);
-		int64		n = (r && r[1]) ? strtoll(r[1], NULL, 10) : 0;
+		Datum		result = ebr_apply_forward_call(atoi(version), batch ? atoi(batch) : 0,
+											 batch != NULL, last);
+		ArrayType  *array = DatumGetArrayTypeP(result);
+		Datum	   *values;
+		bool	   *nulls;
+		int			nvalues;
+		int64		n;
 
-		last = r ? r[0] : NULL;
+		deconstruct_array_builtin(array, TEXTOID, &values, &nulls, &nvalues);
+		if (nvalues != 2)
+			elog(ERROR, "pg_ebr: unexpected apply_forward result");
+		n = nulls[1] ? 0 : strtoll(text_to_cstring(DatumGetTextPP(values[1])), NULL, 10);
+		last = nulls[0] ? NULL : MemoryContextStrdup(caller, text_to_cstring(DatumGetTextPP(values[0])));
 		total += n;
-		if (batch == NULL || n == 0)
+		if (batch == NULL || n <= 0 || last == NULL)
 			break;
 		SPI_commit();
 		EnsurePortalSnapshotExists();
@@ -960,6 +1133,10 @@ ebr_create_ev_trigger(PG_FUNCTION_ARGS)
 
 	if (tbl == NULL)
 		ebr_raise("42809", NULL, NULL, "%s is not an editioning view", S(regclass_text(view)));
+	if (!ebr_qbool("SELECT ebr._owns_relation($1::oid) AND ebr._owns_relation($2::oid)",
+				   2, oidstr(view), tbl[0]))
+		ebr_raise("42501", NULL, NULL, "permission denied to create a trigger on this editioning view");
+	ebr_registry_write_on();
 	initStringInfo(&ev);
 	if (events & 4)
 	{
@@ -976,12 +1153,12 @@ ebr_create_ev_trigger(PG_FUNCTION_ARGS)
 			char	   *cols_arr = OidOutputFunctionCall(F_ARRAY_OUT, PointerGetDatum(columns));
 			char	   *cols = ebr_qtext("SELECT string_agg(quote_ident(ta.attname), ', ' ORDER BY va.attnum)"
 										 " FROM (SELECT ebr._ev_column_map($2::oid) AS map) m, pg_attribute va"
-										 " JOIN pg_attribute ta ON ta.attrelid = $1::oid"
+										 " JOIN pg_catalog.pg_attribute ta ON ta.attrelid = $1::oid"
 										 " WHERE va.attrelid = $2::oid AND va.attname = ANY ($3::text[]) AND ta.attnum = m.map[va.attnum]",
 										 3, tbl[0], oidstr(view), cols_arr);
 
 			if (cols == NULL ||
-				!ebr_qbool("SELECT cardinality($2::text[]) = (SELECT count(*) FROM pg_attribute WHERE attrelid = $1::oid AND attname = ANY ($2::text[]))",
+				!ebr_qbool("SELECT cardinality($2::text[]) = (SELECT count(*) FROM pg_catalog.pg_attribute WHERE attrelid = $1::oid AND attname = ANY ($2::text[]))",
 						   2, oidstr(view), cols_arr))
 				ebr_raise("42703", NULL, NULL, "UPDATE OF names a column that is not in the editioning view");
 			appendStringInfo(&ev, "UPDATE OF %s", cols);
@@ -1012,11 +1189,60 @@ ebr_create_ev_trigger(PG_FUNCTION_ARGS)
 			if (!nulls[i])
 				appendStringInfo(&call, ", %s", quote_literal_cstr(text_to_cstring(DatumGetTextPP(elems[i]))));
 	}
+	ebr_set_local("ebr._last_version", "");
 	ebr_exec(psprintf("CREATE %sTRIGGER %s %s %s ON %s FOR EACH ROW EXECUTE FUNCTION ebr._ev_trigger(%s)",
 					   replace ? "OR REPLACE " : "", qi(name), before ? "BEFORE" : "AFTER", ev.data, tbl[1], call.data), 0);
-	ebr_qexec("UPDATE ebr.trigger_version SET ev_view_name = (SELECT relname FROM pg_class WHERE oid = $1::oid)"
-			  " WHERE version_id = current_setting('ebr._last_version')::integer", 1, oidstr(view));
+	{
+		const char *last_version = ebr_private_get("ebr._last_version");
+		char	   *version_id = NULL;
+
+		if (last_version != NULL && last_version[0] != '\0')
+			version_id = pstrdup(last_version);
+		else if (replace)
+			/* CREATE OR REPLACE can reuse an existing registry row instead of
+			 * emitting a new _last_version.  Select that row only after the
+			 * physical trigger has been replaced. */
+			version_id = ebr_qtext("SELECT version_id::text FROM ebr.trigger_version"
+								   " WHERE table_oid = $1::oid AND trigger_name = $2::name"
+								   "   AND edition_name = $3 AND kind = 'regular' AND NOT nonexistent"
+								   "   AND trigger_oid IS NOT NULL", 3, tbl[0], name, ebr_current_edition());
+		if (version_id == NULL ||
+			!ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version tv"
+					   " JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
+					   " WHERE tv.version_id = $1::integer AND tv.table_oid = $2::oid"
+					   "   AND pg_get_triggerdef(tg.oid) LIKE '%ebr.trigger_fires(%')", 2, version_id, tbl[0]))
+			ebr_raise("42809", NULL, NULL, "editioning view trigger could not be registered with dispatch protection");
+		ebr_qexec("UPDATE ebr.trigger_version SET ev_view_name = (SELECT relname FROM pg_catalog.pg_class WHERE oid = $1::oid)"
+				  " WHERE version_id = $2::integer", 2, oidstr(view), version_id);
+	}
+	ebr_registry_write_off();
 	PG_RETURN_VOID();
+}
+
+/* Internal C caller for the SQL-entry routine.  Null array arguments are
+ * represented explicitly in fcinfo->args[].isnull. */
+Datum
+ebr_create_ev_trigger_call(Oid view, const char *name, bool before, int events,
+						   ArrayType *columns, Oid function, ArrayType *args, bool replace)
+{
+	FmgrInfo	flinfo;
+	Name		trigger_name = (Name) palloc0(NAMEDATALEN);
+	LOCAL_FCINFO(fcinfo, 8);
+
+	namestrcpy(trigger_name, name);
+	memset(&flinfo, 0, sizeof(flinfo));
+	InitFunctionCallInfoData(*fcinfo, &flinfo, 8, InvalidOid, NULL, NULL);
+	fcinfo->args[0].value = ObjectIdGetDatum(view);
+	fcinfo->args[1].value = NameGetDatum(trigger_name);
+	fcinfo->args[2].value = BoolGetDatum(before);
+	fcinfo->args[3].value = Int32GetDatum(events);
+	fcinfo->args[4].value = columns != NULL ? PointerGetDatum(columns) : (Datum) 0;
+	fcinfo->args[5].value = ObjectIdGetDatum(function);
+	fcinfo->args[6].value = args != NULL ? PointerGetDatum(args) : (Datum) 0;
+	fcinfo->args[7].value = BoolGetDatum(replace);
+	for (int i = 0; i < 8; i++)
+		fcinfo->args[i].isnull = (i == 4 && columns == NULL) || (i == 6 && args == NULL);
+	return ebr_create_ev_trigger(fcinfo);
 }
 
 /* The base table of an editioning view (for DROP TRIGGER name ON view). */

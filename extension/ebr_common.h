@@ -7,6 +7,7 @@
 #include "postgres.h"
 #include "fmgr.h"
 #include "nodes/pg_list.h"
+#include "utils/array.h"
 
 /* PostgreSQL 18 marks functions that do not return with a prefix; older versions do not have it. */
 #ifndef pg_noreturn
@@ -35,10 +36,27 @@ extern char *ebr_array_arg(List *items);
 #define EBR_SPLIT(n) "string_to_array(" n ", chr(31))"
 
 /* pg_ebr's own DDL marker (event triggers and hooks stand aside). */
+extern void ebr_internal_init(void);
 extern void ebr_set_internal(bool on);
 extern bool ebr_in_internal(void);
 extern char *ebr_save_internal(void);
 extern void ebr_restore_internal(const char *saved);
+
+/* Backend-private, transaction-scoped values used by the DDL pipeline.
+ * They deliberately do not have same-named user-settable GUCs. */
+extern void ebr_private_set(const char *name, const char *value);
+extern const char *ebr_private_get(const char *name);
+
+/* Backend-private capability for registry writes performed by C code. */
+extern void ebr_registry_write_on(void);
+extern void ebr_registry_write_off(void);
+extern bool ebr_registry_write_trusted(void);
+
+/* One-shot backend token for the explicit extension uninstall workflow.
+ * Setting it to false consumes/disarms it irreversibly for this transaction;
+ * setting it to true explicitly requests a fresh preparation. */
+extern void ebr_set_uninstall_prepared(bool prepared);
+extern bool ebr_uninstall_prepared(void);
 
 /* Editions. */
 extern char *ebr_norm_edition(const char *raw);
@@ -49,6 +67,8 @@ extern bool ebr_list_has(List *list, const char *s);
 extern bool ebr_is_effective_root(const char *edition);
 extern char *ebr_default_edition(void);
 extern char *ebr_current_edition(void);
+extern void ebr_session_init(void);
+extern void ebr_set_session_edition(const char *edition);
 extern char *ebr_path_tail(void);
 extern List *ebr_path_entries(const char *path);
 extern char *ebr_path_ident(const char *entry);
@@ -70,6 +90,8 @@ extern bool ebr_is_editioned(Oid classid, Oid objid);
 extern char *ebr_first_violation(const char *schema);
 extern Oid	ebr_find_in_layer(const char *layer, const char *cls, const char *name, const char *args);
 extern bool ebr_is_marker(Oid classid, Oid objid);
+extern bool ebr_is_dropped_marker(Oid classid, Oid objid);
+extern void ebr_reown_in_layer(Oid classid, Oid src, const char *target_layer);
 extern bool ebr_visible_version(const char *schema, const char *cls, const char *name, const char *args,
 								List *editions, Oid *objid, char **edition);
 extern void ebr_identity(Oid classid, Oid objid, const char **cls, char **name, char **args);
@@ -87,10 +109,25 @@ extern Datum ebr_check_noneditioned_proc(PG_FUNCTION_ARGS);
 extern Datum ebr_on_trigger_ddl(PG_FUNCTION_ARGS);
 extern Datum ebr_on_trigger_drop(PG_FUNCTION_ARGS);
 extern Datum ebr_on_view_ddl(PG_FUNCTION_ARGS);
+extern void ebr_drop_ev_triggers_for_view(Oid view);
 extern Datum ebr_repin_crossedition(PG_FUNCTION_ARGS);
+extern Datum ebr_pin_crossedition_function(PG_FUNCTION_ARGS);
+extern Datum ebr_actualize_if_inherited(PG_FUNCTION_ARGS);
+extern Datum ebr_guard_qualified_change(PG_FUNCTION_ARGS);
+extern Datum ebr_set_read_only_trigger_sql(PG_FUNCTION_ARGS);
+extern Datum ebr_register_editioning_view_sql(PG_FUNCTION_ARGS);
+extern Datum ebr_rebind_trigger_sql(PG_FUNCTION_ARGS);
+extern Datum ebr_after_enable(PG_FUNCTION_ARGS);
+extern Datum ebr_before_drop_edition(PG_FUNCTION_ARGS);
+extern Datum ebr_trigger_for_alter(PG_FUNCTION_ARGS);
+extern Datum ebr_apply_use_grants_sql(PG_FUNCTION_ARGS);
+extern Datum ebr_refresh_defaults_sql(PG_FUNCTION_ARGS);
 
 /* Plan invalidation (pg_ebr.c). */
 extern Datum ebr_invalidate_plans(PG_FUNCTION_ARGS);
 extern Datum ebr_flush_plan_invalidations(PG_FUNCTION_ARGS);
+extern Datum ebr_apply_forward_call(int32 version, int32 batch, bool batch_given, const char *after);
+extern Datum ebr_create_ev_trigger_call(Oid view, const char *name, bool before, int events,
+										ArrayType *columns, Oid function, ArrayType *args, bool replace);
 
 #endif

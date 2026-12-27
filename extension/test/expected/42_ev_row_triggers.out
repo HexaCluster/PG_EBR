@@ -37,6 +37,86 @@ CREATE TRIGGER emp_ad AFTER INSERT OR DELETE ON emp FOR EACH ROW EXECUTE FUNCTIO
 CREATE TRIGGER
 CREATE FUNCTION ebr_test.log() RETURNS text LANGUAGE sql AS $$ SELECT coalesce(string_agg(msg, ' | ' ORDER BY seq), '') FROM hr.log_ $$;
 CREATE FUNCTION
+-- Renaming an editioning view keeps the row-trigger restriction attached to
+-- the new identity; rollback must restore both registry names.
+BEGIN;
+BEGIN
+ALTER VIEW emp RENAME TO emp_renamed;
+ALTER VIEW
+SELECT ebr_test.eq((SELECT view_name FROM ebr.editioning_view WHERE view_oid = 'hr.emp_renamed'::regclass), 'emp_renamed', 'editioning view rename updates registry');
+                     eq                      
+---------------------------------------------
+ ok: editioning view rename updates registry
+(1 row)
+
+SELECT ebr_test.eq((SELECT ev_view_name FROM ebr.trigger_version WHERE trigger_name = 'emp_biu' AND edition_name = 'ora$base'), 'emp_renamed', 'row trigger follows editioning view rename');
+                       eq                       
+------------------------------------------------
+ ok: row trigger follows editioning view rename
+(1 row)
+
+ROLLBACK;
+ROLLBACK
+SELECT ebr_test.eq((SELECT ev_view_name FROM ebr.trigger_version WHERE trigger_name = 'emp_biu' AND edition_name = 'ora$base'), 'emp', 'rename rollback restores row trigger restriction');
+                          eq                          
+------------------------------------------------------
+ ok: rename rollback restores row trigger restriction
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid = 'hr.emp_'::regclass AND tgname IN ('emp_biu$ora$base', 'emp_ad$ora$base'))::int, 2, 'EV physical triggers are present');
+                  eq                  
+--------------------------------------
+ ok: EV physical triggers are present
+(1 row)
+
+-- Turning the view into an ordinary view removes its EV wrappers instead of
+-- leaving triggers that cannot map rows.  The transaction rolls everything back.
+BEGIN;
+BEGIN
+CREATE OR REPLACE VIEW emp AS SELECT id, first_name AS fname, phone FROM emp_;
+NOTICE:  pg_ebr: row trigger emp_ad on editioning view emp removed
+NOTICE:  pg_ebr: row trigger emp_biu on editioning view emp removed
+CREATE VIEW
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.editioning_view WHERE view_oid = 'hr.emp'::regclass)::int, 0, 'ordinary replacement unregisters editioning view');
+                          eq                          
+------------------------------------------------------
+ ok: ordinary replacement unregisters editioning view
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.trigger_version WHERE trigger_name = 'emp_biu' AND edition_name = 'ora$base')::int, 0, 'EV row trigger removed with view registration');
+                        eq                         
+---------------------------------------------------
+ ok: EV row trigger removed with view registration
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid = 'hr.emp_'::regclass AND tgname IN ('emp_biu$ora$base', 'emp_ad$ora$base'))::int, 0, 'ordinary replacement drops physical EV triggers');
+                         eq                          
+-----------------------------------------------------
+ ok: ordinary replacement drops physical EV triggers
+(1 row)
+
+INSERT INTO emp VALUES (90, 'ordinary', '000');
+INSERT 0 1
+SELECT ebr_test.eq((SELECT count(*) FROM emp_ WHERE id = 90)::int, 1, 'DML works after EV trigger cleanup');
+                   eq                   
+----------------------------------------
+ ok: DML works after EV trigger cleanup
+(1 row)
+
+ROLLBACK;
+ROLLBACK
+SELECT ebr_test.eq((SELECT ev_view_name FROM ebr.trigger_version WHERE trigger_name = 'emp_biu' AND edition_name = 'ora$base'), 'emp', 'rollback restores EV row trigger');
+                  eq                  
+--------------------------------------
+ ok: rollback restores EV row trigger
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid = 'hr.emp_'::regclass AND tgname IN ('emp_biu$ora$base', 'emp_ad$ora$base'))::int, 2, 'rollback restores physical EV triggers');
+                     eq                     
+--------------------------------------------
+ ok: rollback restores physical EV triggers
+(1 row)
+
 -- DML through the editioning view fires them, with the view's column names
 INSERT INTO emp VALUES (1, 'steven', '515');
 INSERT 0 1
@@ -140,6 +220,69 @@ SELECT ebr_test.eq(ebr_test.log(), 'v2 INSERT karen | emp emp_biu BEFORE INSERT 
                                 eq                                
 ------------------------------------------------------------------
  ok: each edition fires its own version; the drop was per edition
+(1 row)
+
+RESET search_path;
+RESET
+-- Native view removal and cascaded view removal must both remove the physical
+-- wrappers from the base table, not just unregister the view.
+SET search_path = hr, public;
+SET
+CREATE TABLE ev_drop_base (id int, val text);
+CREATE TABLE
+CALL ebr.create_editioning_view($$CREATE VIEW ev_drop AS SELECT id, val FROM ev_drop_base$$);
+CALL
+CREATE FUNCTION ev_drop_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE TRIGGER ev_drop_trg BEFORE INSERT ON ev_drop FOR EACH ROW EXECUTE FUNCTION ev_drop_fn();
+CREATE TRIGGER
+SELECT ebr_test.eq((SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid = 'hr.ev_drop_base'::regclass AND tgname = 'ev_drop_trg$ora$base')::int, 1, 'DROP VIEW starts with a physical EV trigger');
+                       eq                        
+-------------------------------------------------
+ ok: DROP VIEW starts with a physical EV trigger
+(1 row)
+
+DROP VIEW ev_drop;
+NOTICE:  pg_ebr: row trigger ev_drop_trg on editioning view ev_drop removed
+DROP VIEW
+SELECT ebr_test.eq((SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid = 'hr.ev_drop_base'::regclass AND tgname = 'ev_drop_trg$ora$base')::int, 0, 'DROP VIEW removes the physical EV trigger');
+                      eq                       
+-----------------------------------------------
+ ok: DROP VIEW removes the physical EV trigger
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.editioning_view WHERE schema_name = 'hr' AND view_name = 'ev_drop')::int, 0, 'DROP VIEW unregisters the editioning view');
+                      eq                       
+-----------------------------------------------
+ ok: DROP VIEW unregisters the editioning view
+(1 row)
+
+CREATE TABLE ev_cascade_base (id int, val text);
+CREATE TABLE
+CALL ebr.create_editioning_view($$CREATE VIEW ev_cascade AS SELECT id, val FROM ev_cascade_base$$);
+CALL
+CREATE TRIGGER ev_cascade_trg BEFORE INSERT ON ev_cascade FOR EACH ROW EXECUTE FUNCTION ev_drop_fn();
+CREATE TRIGGER
+SELECT ebr_test.eq((SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid = 'hr.ev_cascade_base'::regclass AND tgname = 'ev_cascade_trg$ora$base')::int, 1, 'cascade starts with a physical EV trigger');
+                      eq                       
+-----------------------------------------------
+ ok: cascade starts with a physical EV trigger
+(1 row)
+
+ALTER TABLE ev_cascade_base DROP COLUMN val CASCADE;
+NOTICE:  drop cascades to view ev_cascade
+NOTICE:  pg_ebr: row trigger ev_cascade_trg on editioning view ev_cascade removed
+ALTER TABLE
+SELECT ebr_test.eq((SELECT count(*) FROM pg_catalog.pg_trigger WHERE tgrelid = 'hr.ev_cascade_base'::regclass AND tgname = 'ev_cascade_trg$ora$base')::int, 0, 'cascaded view removal deletes the physical EV trigger');
+                            eq                             
+-----------------------------------------------------------
+ ok: cascaded view removal deletes the physical EV trigger
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*) FROM ebr.editioning_view WHERE schema_name = 'hr' AND view_name = 'ev_cascade')::int, 0, 'cascaded view removal unregisters the editioning view');
+                            eq                             
+-----------------------------------------------------------
+ ok: cascaded view removal unregisters the editioning view
 (1 row)
 
 RESET search_path;

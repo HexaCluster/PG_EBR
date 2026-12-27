@@ -55,3 +55,10 @@ LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_visible_version_oid';
 -- Base schemas of editions-enabled schemas (where root versions live), for the hook's pre-check.
 CREATE FUNCTION ebr._base_schema_oids() RETURNS oid[]
 LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_base_schema_oids';
+
+-- The ProcessUtility hook calls these routines directly in C.
+REVOKE EXECUTE ON FUNCTION
+    ebr._actualize_if_inherited(oid, oid),
+    ebr._guard_qualified_change(oid, oid),
+    ebr._trigger_for_alter(regclass, name)
+FROM PUBLIC;

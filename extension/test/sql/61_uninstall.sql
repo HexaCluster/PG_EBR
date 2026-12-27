@@ -16,8 +16,20 @@ CALL ebr.actualize('view', 'tv');
 SELECT ebr_test.eq((SELECT count(*) FROM ebr.editioning_views_ae WHERE view_name = 'tv')::int, 2, 'an actualized editioning view is an editioning view');
 CALL ebr.set_editioning_view_read_only('tv', true);
 CALL ebr.set_default_edition('v2');
-SELECT ebr_test.err($$DROP EXTENSION pg_ebr$$, '2BP01', 'plain DROP EXTENSION refused while trigger versions depend on it');
+SELECT ebr_test.err($$DROP EXTENSION pg_ebr$$, '2BP01', 'plain DROP EXTENSION requires preparation', 'explicit uninstall preparation');
+-- An unrelated subtransaction rollback must not revoke an already committed
+-- preparation; the following DROP proves that the token survived.
 CALL ebr.prepare_uninstall();
+BEGIN;
+DO $$
+BEGIN
+  BEGIN
+    PERFORM 1/0;
+  EXCEPTION WHEN OTHERS THEN
+    NULL;
+  END;
+END $$;
+COMMIT;
 SELECT tgname, pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid = 'hr.t'::regclass ORDER BY 1;
 DROP EXTENSION pg_ebr;
 SET search_path = "hr$v2", hr, public;

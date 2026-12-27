@@ -19,4 +19,22 @@ SELECT msg FROM log_ WHERE msg LIKE '% 10';
 ROLLBACK;
 CALL ebr.set_edition('v3');
 SELECT id, phone, tag FROM dir ORDER BY id;
-DO $$ BEGIN BEGIN CALL ebr.set_edition('ora$base'); EXCEPTION WHEN OTHERS THEN RAISE NOTICE 'ora$base: %', SQLERRM; END; END $$;
+DO $$
+DECLARE
+  failed boolean := false;
+  state text;
+BEGIN
+  BEGIN
+    CALL ebr.set_edition('ora$base');
+  EXCEPTION WHEN OTHERS THEN
+    failed := true;
+    GET STACKED DIAGNOSTICS state = RETURNED_SQLSTATE;
+    IF state <> '55000' THEN
+      RAISE EXCEPTION 'unexpected error switching to retired ora$base: % (%)', SQLERRM, state;
+    END IF;
+    RAISE NOTICE 'ora$base: %', SQLERRM;
+  END;
+  IF NOT failed THEN
+    RAISE EXCEPTION 'ora$base should be retired';
+  END IF;
+END $$;

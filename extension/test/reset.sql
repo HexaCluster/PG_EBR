@@ -3,27 +3,71 @@
 \set ECHO none
 \set QUIET on
 \set VERBOSITY terse
+\set ON_ERROR_STOP on
 SET client_min_messages = warning;
+
+-- This script drops extensions, schemas and known test objects.  Never run it
+-- against an application database; pg_regress uses contrib_regression.  The
+-- explicit override is for a deliberately disposable, named test database.
+DO $$
+BEGIN
+  IF current_database() <> 'contrib_regression'
+     AND current_setting('pg_ebr.test_reset', true) IS DISTINCT FROM 'on' THEN
+    RAISE EXCEPTION 'refusing destructive pg_ebr test reset in database %', current_database();
+  END IF;
+END $$;
+
+-- Remember actual layer names before dropping the extension, rather than
+-- dropping every schema containing a dollar sign.  The second predicate also
+-- cleans layers left by an interrupted earlier test run.
+DROP TABLE IF EXISTS pg_temp.ebr_test_schema_cleanup;
+CREATE TEMP TABLE ebr_test_schema_cleanup (nspname name PRIMARY KEY);
+INSERT INTO ebr_test_schema_cleanup
+SELECT nspname FROM pg_catalog.pg_namespace
+WHERE nspname IN ('hr', 'sales', 'other', 'ebr_test', 'ebr_app', 'app')
+   OR (strpos(nspname, '$') > 0 AND split_part(nspname, '$', 1) IN ('hr', 'sales', 'other', 'ebr_test', 'ebr_app', 'app'));
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_ebr') THEN
+    INSERT INTO ebr_test_schema_cleanup (nspname)
+    SELECT layer_schema FROM ebr.layer
+    ON CONFLICT DO NOTHING;
+  END IF;
+END $$;
+
+-- Test cleanup is a superuser restore operation, not an application uninstall.
+SET ebr.internal = on;
 DROP EXTENSION IF EXISTS pg_ebr CASCADE;
+RESET ebr.internal;
 DROP EXTENSION IF EXISTS dblink;
+
 DO $$
 DECLARE r record;
 BEGIN
-  -- layers and test schemas left by an earlier test file
-  FOR r IN SELECT nspname FROM pg_namespace
-           WHERE nspname LIKE '%$%' OR nspname IN ('hr', 'sales', 'other', 'ebr_test', 'ebr_app', 'app') LOOP
-    EXECUTE format('DROP SCHEMA %I CASCADE', r.nspname);
+  FOR r IN SELECT nspname FROM ebr_test_schema_cleanup LOOP
+    EXECUTE format('DROP SCHEMA IF EXISTS %I CASCADE', r.nspname);
   END LOOP;
   EXECUTE format('ALTER DATABASE %I RESET search_path', current_database());
-  FOR r IN SELECT rolname FROM pg_roles WHERE rolname LIKE 'regress\_ebr\_%' LOOP
+  FOR r IN SELECT rolname FROM pg_catalog.pg_roles WHERE rolname LIKE 'regress\_ebr\_%' LOOP
     EXECUTE format('ALTER ROLE %I IN DATABASE %I RESET search_path', r.rolname, current_database());
   END LOOP;
 END $$;
+DROP TABLE ebr_test_schema_cleanup;
+
+-- Objects deliberately created in public by the regression scenarios must not
+-- leak into the next test (notably the lint test).
+DROP FUNCTION IF EXISTS public.plain() CASCADE;
+DROP FUNCTION IF EXISTS public.pl() CASCADE;
+DROP FUNCTION IF EXISTS public.pf() CASCADE;
+DROP FUNCTION IF EXISTS public.outside() CASCADE;
+DROP VIEW IF EXISTS public.pv CASCADE;
+DROP FUNCTION IF EXISTS public.pa() CASCADE;
+
 SET search_path = "$user", public;
 CREATE EXTENSION pg_ebr;
 DO $$ BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'regress_ebr_app') THEN CREATE ROLE regress_ebr_app LOGIN; END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'regress_ebr_dev') THEN CREATE ROLE regress_ebr_dev LOGIN; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'regress_ebr_app') THEN CREATE ROLE regress_ebr_app LOGIN; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'regress_ebr_dev') THEN CREATE ROLE regress_ebr_dev LOGIN; END IF;
 END $$;
 CREATE SCHEMA ebr_test;
 -- eq: assert two values are equal; prints "ok: label" or raises "FAIL: label".

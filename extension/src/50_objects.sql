@@ -34,6 +34,10 @@ LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_is_editioned_sql';
 CREATE FUNCTION ebr._argtypes(p_proc oid) RETURNS text
 LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_argtypes_sql';
 
+-- Canonical, search_path-independent type rendering used by marker identity.
+CREATE FUNCTION ebr._format_type(p_type oid) RETURNS text
+LANGUAGE c IMMUTABLE AS 'MODULE_PATHNAME', 'ebr_format_type_sql';
+
 -- Find, in one layer, the object with the given class, name and argument types.
 CREATE FUNCTION ebr._find_in_layer(p_layer name, p_class text, p_name name, p_argtypes text) RETURNS oid
 LANGUAGE c STABLE AS 'MODULE_PATHNAME', 'ebr_find_in_layer_sql';

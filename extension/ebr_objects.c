@@ -24,6 +24,7 @@
 #include "utils/fmgroids.h"
 #include "utils/formatting.h"
 #include "utils/guc.h"
+#include "utils/acl.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 #include "utils/tuplestore.h"
@@ -184,17 +185,17 @@ ebr_obj_namespace(Oid classid, Oid objid)
 		ReleaseSysCache(tup);
 	}
 	else
-		return ebr_qtext("SELECT n.nspname::text FROM pg_namespace n WHERE n.oid = CASE $1::oid"
-						 " WHEN 'pg_statistic_ext'::regclass THEN (SELECT stxnamespace FROM pg_statistic_ext WHERE oid = $2::oid)"
-						 " WHEN 'pg_ts_config'::regclass THEN (SELECT cfgnamespace FROM pg_ts_config WHERE oid = $2::oid)"
-						 " WHEN 'pg_ts_dict'::regclass THEN (SELECT dictnamespace FROM pg_ts_dict WHERE oid = $2::oid)"
-						 " WHEN 'pg_ts_parser'::regclass THEN (SELECT prsnamespace FROM pg_ts_parser WHERE oid = $2::oid)"
-						 " WHEN 'pg_ts_template'::regclass THEN (SELECT tmplnamespace FROM pg_ts_template WHERE oid = $2::oid)"
-						 " WHEN 'pg_operator'::regclass THEN (SELECT oprnamespace FROM pg_operator WHERE oid = $2::oid)"
-						 " WHEN 'pg_opclass'::regclass THEN (SELECT opcnamespace FROM pg_opclass WHERE oid = $2::oid)"
-						 " WHEN 'pg_opfamily'::regclass THEN (SELECT opfnamespace FROM pg_opfamily WHERE oid = $2::oid)"
-						 " WHEN 'pg_collation'::regclass THEN (SELECT collnamespace FROM pg_collation WHERE oid = $2::oid)"
-						 " WHEN 'pg_conversion'::regclass THEN (SELECT connamespace FROM pg_conversion WHERE oid = $2::oid)"
+		return ebr_qtext("SELECT n.nspname::text FROM pg_catalog.pg_namespace n WHERE n.oid = CASE $1::oid"
+						 " WHEN 'pg_statistic_ext'::regclass THEN (SELECT stxnamespace FROM pg_catalog.pg_statistic_ext WHERE oid = $2::oid)"
+						 " WHEN 'pg_ts_config'::regclass THEN (SELECT cfgnamespace FROM pg_catalog.pg_ts_config WHERE oid = $2::oid)"
+						 " WHEN 'pg_ts_dict'::regclass THEN (SELECT dictnamespace FROM pg_catalog.pg_ts_dict WHERE oid = $2::oid)"
+						 " WHEN 'pg_ts_parser'::regclass THEN (SELECT prsnamespace FROM pg_catalog.pg_ts_parser WHERE oid = $2::oid)"
+						 " WHEN 'pg_ts_template'::regclass THEN (SELECT tmplnamespace FROM pg_catalog.pg_ts_template WHERE oid = $2::oid)"
+						 " WHEN 'pg_operator'::regclass THEN (SELECT oprnamespace FROM pg_catalog.pg_operator WHERE oid = $2::oid)"
+						 " WHEN 'pg_opclass'::regclass THEN (SELECT opcnamespace FROM pg_catalog.pg_opclass WHERE oid = $2::oid)"
+						 " WHEN 'pg_opfamily'::regclass THEN (SELECT opfnamespace FROM pg_catalog.pg_opfamily WHERE oid = $2::oid)"
+						 " WHEN 'pg_collation'::regclass THEN (SELECT collnamespace FROM pg_catalog.pg_collation WHERE oid = $2::oid)"
+						 " WHEN 'pg_conversion'::regclass THEN (SELECT connamespace FROM pg_catalog.pg_conversion WHERE oid = $2::oid)"
 						 " END", 2, oidstr(classid), oidstr(objid));
 	if (!OidIsValid(nsp))
 		return NULL;
@@ -269,7 +270,7 @@ argtypes(Oid proc)
 		{
 			if (i > 0)
 				appendStringInfoString(&buf, ", ");
-			appendStringInfoString(&buf, format_type_extended(args->values[i], -1, FORMAT_TYPE_ALLOW_INVALID));
+			appendStringInfoString(&buf, format_type_extended(args->values[i], -1, FORMAT_TYPE_ALLOW_INVALID | FORMAT_TYPE_FORCE_QUALIFY));
 		}
 	}
 	ReleaseSysCache(tup);
@@ -341,14 +342,79 @@ find_in_layer(const char *layer, const char *cls, const char *name, const char *
 }
 
 static bool
-is_marker(Oid classid, Oid objid)
+is_marker(Oid classid, Oid objid, bool check_dropped)
 {
 	const char *cls = class_name(classid);
+	const char *catalog = classid == ProcedureRelationId ? "pg_proc" :
+		classid == RelationRelationId ? "pg_class" : "pg_type";
+	bool		matched;
+	bool		object_exists;
+	const char *drop_markers;
 
 	if (cls == NULL || !OidIsValid(objid))
 		return false;
-	return ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.nonexistent m WHERE m.objid = $1::oid AND m.object_class = $2)",
-					 2, oidstr(objid), cls);
+	/* objid identifies the marker object, not the covered ancestor.  Check
+	 * its identity and pg_ebr comment so a forged registry row cannot turn an
+	 * arbitrary user object into a marker. */
+	matched = ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.nonexistent m"
+					 " JOIN ebr.layer l ON l.layer_schema = m.layer_schema"
+					 "   AND l.schema_name = m.schema_name AND l.edition_name = m.edition_name"
+					 " WHERE m.objid = $1::oid AND m.object_class = $2"
+					 "   AND obj_description($1::oid, $3::name) IN"
+					 "       ('pg_ebr: non-existent in edition ' || m.edition_name,"
+					 "        'pg_ebr: invalid in edition ' || m.edition_name)"
+					 "   AND ((m.object_class = 'proc' AND EXISTS ("
+					 "         SELECT 1 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace"
+					 "         WHERE p.oid = $1::oid AND n.nspname = m.layer_schema"
+					 "           AND p.proname = m.object_name AND ebr._argtypes(p.oid) = m.argtypes))"
+					 "    OR (m.object_class = 'rel' AND EXISTS ("
+					 "         SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
+					 "         WHERE c.oid = $1::oid AND c.relkind = 'v' AND n.nspname = m.layer_schema"
+					 "           AND c.relname = m.object_name AND m.argtypes = ''))"
+					 "    OR (m.object_class = 'type' AND EXISTS ("
+					 "         SELECT 1 FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace"
+					 "         WHERE t.oid = $1::oid AND n.nspname = m.layer_schema"
+					 "           AND t.typname = m.object_name AND m.argtypes = '')))"
+					 ")",
+					 3, oidstr(objid), cls, catalog);
+	if (matched)
+		return true;
+	object_exists = classid == ProcedureRelationId ?
+		SearchSysCacheExists1(PROCOID, ObjectIdGetDatum(objid)) :
+		classid == RelationRelationId ?
+		SearchSysCacheExists1(RELOID, ObjectIdGetDatum(objid)) :
+		SearchSysCacheExists1(TYPEOID, ObjectIdGetDatum(objid));
+	drop_markers = check_dropped ? ebr_private_get("ebr._drop_markers") : NULL;
+	if (object_exists || !check_dropped || drop_markers == NULL || drop_markers[0] == '\0')
+		return false;
+	/* During sql_drop the marker has already disappeared from the catalogs.
+	 * Validate the dropped-object address as well as the registry row: an OID
+	 * alone can be stale or forged, and this function is also called outside
+	 * an event trigger where pg_event_trigger_dropped_objects() is illegal.
+	 * Registry writes remain protected by RLS and the backend-private trusted
+	 * write flag; the pre-drop marker snapshot and dropped address prevent an
+	 * old or forged row from matching an unrelated object with a reused OID. */
+	return ebr_qbool("SELECT EXISTS ("
+					 " SELECT 1 FROM ebr.nonexistent m"
+					 " JOIN ebr.layer l ON l.layer_schema = m.layer_schema"
+					 "   AND l.schema_name = m.schema_name AND l.edition_name = m.edition_name"
+					 " JOIN pg_catalog.pg_event_trigger_dropped_objects() d"
+					 "   ON d.objid = m.objid"
+					 "  AND d.classid = CASE $2 WHEN 'proc' THEN 'pg_catalog.pg_proc'::regclass"
+					 "                           WHEN 'rel' THEN 'pg_catalog.pg_class'::regclass"
+					 "                           ELSE 'pg_catalog.pg_type'::regclass END"
+					 "  AND d.schema_name = m.layer_schema AND d.original"
+					 " WHERE m.objid = $1::oid AND m.object_class = $2"
+					 "   AND m.objid::text = ANY (string_to_array(rtrim($3, ','), ','))"
+					 "   AND d.address_names[array_length(d.address_names, 1)] = m.object_name"
+					 "   AND ((m.object_class = 'proc' AND d.object_type = m.object_kind"
+					 "         AND COALESCE((SELECT string_agg(ebr._format_type(x::regtype::oid), ', ' ORDER BY ord)"
+					 "                       FROM unnest(d.address_args) WITH ORDINALITY u(x, ord)), '') = m.argtypes)"
+					 "      OR (m.object_class = 'rel' AND d.object_type = 'view'"
+					 "          AND COALESCE(array_length(d.address_args, 1), 0) = 0)"
+					 "      OR (m.object_class = 'type' AND d.object_type IN ('type', 'domain')"
+					 "          AND COALESCE(array_length(d.address_args, 1), 0) = 0)))",
+					 3, oidstr(objid), cls, drop_markers);
 }
 
 /* Nearest version in the given editions (nearest first); false when none or a marker. */
@@ -367,7 +433,7 @@ visible_version(const char *schema, const char *cls, const char *name, const cha
 
 		if (OidIsValid(o))
 		{
-			if (is_marker(class_oid(cls), o))
+			if (is_marker(class_oid(cls), o, false))
 				return false;
 			*objid = o;
 			*edition = ed;
@@ -449,6 +515,7 @@ create_marker(const char *marker_id)
 
 	if (m == NULL)
 		elog(ERROR, "pg_ebr: marker %s not found", marker_id);
+	ebr_registry_write_on();
 	cls = m[0];
 	status = m[1];
 	kind = m[2];
@@ -501,6 +568,7 @@ create_marker(const char *marker_id)
 					   lit(psprintf("pg_ebr: %s in edition %s", invalid ? "invalid" : "non-existent", S(ed)))), 0);
 	ebr_qexec("UPDATE ebr.nonexistent SET objid = $1::oid WHERE marker_id = $2::integer", 2, oidstr(oid), marker_id);
 	ebr_restore_internal(saved);
+	ebr_registry_write_off();
 }
 
 /*
@@ -515,19 +583,21 @@ add_marker(const char *schema, const char *edition, Oid classid, Oid objid, cons
 		strcmp(id.cls, "rel") == 0 ? "view" : "type";
 	char	   *marker_id;
 
+	ebr_registry_write_on();
 	marker_id = ebr_qtext("INSERT INTO ebr.nonexistent (edition_name, schema_name, layer_schema, object_class, object_kind,"
 						  " object_name, argtypes, result, status, message)"
 						  " VALUES ($1, $2, $3, $4, $5, $6, $7,"
 						  "  CASE WHEN $4 = 'proc' AND $5 <> 'procedure' THEN pg_get_function_result($8::oid)"
 						  "       WHEN $4 = 'rel'"
 						  "       THEN (SELECT string_agg(format('NULL::%s AS %I', format_type(a.atttypid, a.atttypmod), a.attname), ', ' ORDER BY a.attnum)"
-						  "             FROM pg_attribute a WHERE a.attrelid = $8::oid AND a.attnum > 0 AND NOT a.attisdropped) END,"
+						  "             FROM pg_catalog.pg_attribute a WHERE a.attrelid = $8::oid AND a.attnum > 0 AND NOT a.attisdropped) END,"
 						  "  $9, $10)"
 						  " RETURNING marker_id",
 						  10, edition, schema, ebr_layer_of(schema, edition), id.cls, kind, id.name, id.args,
 						  oidstr(objid), status, message);
 	create_marker(marker_id);
 	(void) DirectFunctionCall2(ebr_invalidate_plans, ObjectIdGetDatum(classid), ObjectIdGetDatum(objid));
+	ebr_registry_write_off();
 }
 
 /* -------------------------------------------------------------------------------------------
@@ -551,14 +621,14 @@ definition_sql(Oid classid, Oid objid, const char *target, const char *render_ed
 	if (kind != NULL && strcmp(kind, "view") == 0)
 	{
 		char	  **r = ebr_qrow("SELECT c.relname, CASE WHEN c.reloptions IS NULL THEN '' ELSE ' WITH (' || array_to_string(c.reloptions, ', ') || ')' END,"
-								 " rtrim(pg_get_viewdef(c.oid), E'; \\n') FROM pg_class c WHERE c.oid = $1::oid", 1, oidstr(objid));
+								 " rtrim(pg_get_viewdef(c.oid), E'; \\n') FROM pg_catalog.pg_class c WHERE c.oid = $1::oid", 1, oidstr(objid));
 
 		sql = psprintf("CREATE %sVIEW %s.%s%s AS %s", orr, qi(target), qi(r[0]), S(r[1]), S(r[2]));
 	}
 	else if (kind != NULL && (strcmp(kind, "function") == 0 || strcmp(kind, "procedure") == 0))
 	{
-		char	  **r = ebr_qrow("SELECT p.proname, n.nspname, pg_get_functiondef(p.oid) FROM pg_proc p"
-								 " JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.oid = $1::oid", 1, oidstr(objid));
+		char	  **r = ebr_qrow("SELECT p.proname, n.nspname, pg_get_functiondef(p.oid) FROM pg_catalog.pg_proc p"
+								 " JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE p.oid = $1::oid", 1, oidstr(objid));
 		char	   *head = psprintf("CREATE OR REPLACE %s %s.%s(", upper_ascii(kind), qi(r[1]), qi(r[0]));
 
 		if (r[2] == NULL || strncmp(r[2], head, strlen(head)) != 0)
@@ -585,23 +655,23 @@ definition_sql(Oid classid, Oid objid, const char *target, const char *render_ed
 		if (typtype == TYPTYPE_COMPOSITE)
 			sql = ebr_qtext("SELECT format('CREATE TYPE %I.%I AS (%s)', $1::name, $2::name,"
 							" string_agg(format('%I %s%s', a.attname, format_type(a.atttypid, a.atttypmod),"
-							"   CASE WHEN a.attcollation <> 0 AND a.attcollation <> (SELECT typcollation FROM pg_type WHERE oid = a.atttypid)"
+							"   CASE WHEN a.attcollation <> 0 AND a.attcollation <> (SELECT typcollation FROM pg_catalog.pg_type WHERE oid = a.atttypid)"
 							"        THEN ' COLLATE ' || a.attcollation::regcollation::text ELSE '' END), ', ' ORDER BY a.attnum))"
-							" FROM pg_attribute a WHERE a.attrelid = $3::oid AND a.attnum > 0 AND NOT a.attisdropped",
+							" FROM pg_catalog.pg_attribute a WHERE a.attrelid = $3::oid AND a.attnum > 0 AND NOT a.attisdropped",
 							3, target, typname, oidstr(typrelid));
 		else if (typtype == TYPTYPE_ENUM)
 			sql = ebr_qtext("SELECT format('CREATE TYPE %I.%I AS ENUM (%s)', $1::name, $2::name,"
 							" string_agg(quote_literal(enumlabel), ', ' ORDER BY enumsortorder))"
-							" FROM pg_enum WHERE enumtypid = $3::oid", 3, target, typname, oidstr(objid));
+							" FROM pg_catalog.pg_enum WHERE enumtypid = $3::oid", 3, target, typname, oidstr(objid));
 		else if (typtype == TYPTYPE_DOMAIN)
 			sql = ebr_qtext("SELECT format('CREATE DOMAIN %I.%I AS %s', $1::name, t.typname, format_type(t.typbasetype, t.typtypmod))"
-							" || CASE WHEN t.typcollation <> 0 AND t.typcollation <> (SELECT typcollation FROM pg_type WHERE oid = t.typbasetype)"
+							" || CASE WHEN t.typcollation <> 0 AND t.typcollation <> (SELECT typcollation FROM pg_catalog.pg_type WHERE oid = t.typbasetype)"
 							"         THEN ' COLLATE ' || t.typcollation::regcollation::text ELSE '' END"
 							" || CASE WHEN t.typdefault IS NOT NULL THEN ' DEFAULT ' || t.typdefault ELSE '' END"
 							" || CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END"
 							" || coalesce((SELECT string_agg(' CONSTRAINT ' || quote_ident(c.conname) || ' ' || pg_get_constraintdef(c.oid), '' ORDER BY c.conname)"
-							"              FROM pg_constraint c WHERE c.contypid = t.oid AND c.contype = 'c'), '')"
-							" FROM pg_type t WHERE t.oid = $2::oid", 2, target, oidstr(objid));
+							"              FROM pg_catalog.pg_constraint c WHERE c.contypid = t.oid AND c.contype = 'c'), '')"
+							" FROM pg_catalog.pg_type t WHERE t.oid = $2::oid", 2, target, oidstr(objid));
 		else
 			ebr_raise("0A000", NULL, NULL, "actualizing type %s (typtype %s) is not supported",
 					  S(ebr_qtext("SELECT $1::oid::regtype::text", 1, psprintf("%u", objid))),
@@ -645,7 +715,7 @@ resolve(const char *kind, const char *name, Oid *classid, Oid *objid)
 	}
 	else
 		ebr_raise("22023", NULL, NULL, "unknown object kind \"%s\" (view, function, procedure, type)", S(kind));
-	if (is_marker(*classid, *objid))
+	if (is_marker(*classid, *objid, false))
 		ebr_raise(strcmp(lk, "view") == 0 ? "42P01" : strcmp(lk, "type") == 0 ? "42704" : "42883",
 				  "ORA-04043", NULL, "%s %s does not exist", lk, S(name));
 }
@@ -659,12 +729,12 @@ editioned_dependency(Oid relid)
 {
 	return ebr_qtext("WITH src(classid, objid) AS ("
 					 "  SELECT 'pg_class'::regclass::oid, $1::oid"
-					 "  UNION ALL SELECT 'pg_attrdef'::regclass, oid FROM pg_attrdef WHERE adrelid = $1::oid"
-					 "  UNION ALL SELECT 'pg_constraint'::regclass, oid FROM pg_constraint WHERE conrelid = $1::oid"
-					 "  UNION ALL SELECT 'pg_class'::regclass, indexrelid FROM pg_index WHERE indrelid = $1::oid"
-					 "  UNION ALL SELECT 'pg_rewrite'::regclass, oid FROM pg_rewrite WHERE ev_class = $1::oid)"
+					 "  UNION ALL SELECT 'pg_attrdef'::regclass, oid FROM pg_catalog.pg_attrdef WHERE adrelid = $1::oid"
+					 "  UNION ALL SELECT 'pg_constraint'::regclass, oid FROM pg_catalog.pg_constraint WHERE conrelid = $1::oid"
+					 "  UNION ALL SELECT 'pg_class'::regclass, indexrelid FROM pg_catalog.pg_index WHERE indrelid = $1::oid"
+					 "  UNION ALL SELECT 'pg_rewrite'::regclass, oid FROM pg_catalog.pg_rewrite WHERE ev_class = $1::oid)"
 					 " SELECT pg_describe_object(d.refclassid, d.refobjid, 0)"
-					 " FROM src JOIN pg_depend d ON d.classid = src.classid AND d.objid = src.objid"
+					 " FROM src JOIN pg_catalog.pg_depend d ON d.classid = src.classid AND d.objid = src.objid"
 					 " WHERE d.deptype = 'n' AND NOT (d.refclassid = 'pg_class'::regclass AND d.refobjid = $1::oid)"
 					 "   AND ebr._is_editioned(d.refclassid, d.refobjid)"
 					 " LIMIT 1", 1, oidstr(relid));
@@ -675,9 +745,9 @@ ebr_first_violation(const char *schema)
 {
 	(void) schema;				/* any relation anywhere may depend on the schema's objects */
 	return ebr_qtext("SELECT format('%s depends on %s', pg_describe_object('pg_class'::regclass, c.oid, 0), ebr._editioned_dependency(c.oid))"
-					 " FROM pg_class c"
+					 " FROM pg_catalog.pg_class c"
 					 " WHERE c.relkind IN ('r', 'p', 'm', 'f', 'i', 'I')"
-					 "   AND c.relnamespace NOT IN (SELECT oid FROM pg_namespace WHERE nspname IN ('pg_catalog', 'information_schema', 'ebr'))"
+					 "   AND c.relnamespace NOT IN (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname IN ('pg_catalog', 'information_schema', 'ebr'))"
 					 "   AND ebr._editioned_dependency(c.oid) IS NOT NULL"
 					 " ORDER BY c.oid LIMIT 1", 0);
 }
@@ -700,9 +770,9 @@ static char *
 acl_of(Oid classid, Oid objid)
 {
 	return ebr_qtext("SELECT (CASE $1::oid"
-					 " WHEN 'pg_proc'::regclass THEN (SELECT proacl FROM pg_proc WHERE oid = $2::oid)"
-					 " WHEN 'pg_class'::regclass THEN (SELECT relacl FROM pg_class WHERE oid = $2::oid)"
-					 " ELSE (SELECT typacl FROM pg_type WHERE oid = $2::oid) END)::text", 2, oidstr(classid), oidstr(objid));
+					 " WHEN 'pg_proc'::regclass THEN (SELECT proacl FROM pg_catalog.pg_proc WHERE oid = $2::oid)"
+					 " WHEN 'pg_class'::regclass THEN (SELECT relacl FROM pg_catalog.pg_class WHERE oid = $2::oid)"
+					 " ELSE (SELECT typacl FROM pg_catalog.pg_type WHERE oid = $2::oid) END)::text", 2, oidstr(classid), oidstr(objid));
 }
 
 static Oid
@@ -732,6 +802,42 @@ owner_of(Oid classid, Oid objid)
 	if (HeapTupleIsValid(tup))
 		ReleaseSysCache(tup);
 	return owner;
+}
+
+/*
+ * When an inherited object is actualized (copied) into another edition's layer, the copy is
+ * created by whoever triggered the actualization -- an ALTER / COMMENT / GRANT may come from a DBA
+ * or another role, not from the object's owner. The copy must keep the owner of the covered
+ * version: otherwise a SECURITY DEFINER function is silently re-owned and starts running with the
+ * actualizing role's rights. Only attempt it when the actualizing role is a superuser or a member
+ * of that owner role (otherwise ALTER ... OWNER would fail and abort the statement), leaving the
+ * copy as-is in the rare case it is not -- never worse than before. Run under the internal marker
+ * so the ownership change is not itself routed by the event triggers.
+ */
+void
+ebr_reown_in_layer(Oid classid, Oid src, const char *target_layer)
+{
+	Identity	id = identity(classid, src);
+	Oid			owner = owner_of(classid, src);
+	Oid			newoid;
+	char	   *target;
+	char	   *prev;
+
+	if (!OidIsValid(owner) || target_layer == NULL)
+		return;
+	newoid = find_in_layer(target_layer, id.cls, id.name, id.args);
+	if (!OidIsValid(newoid) || owner_of(classid, newoid) == owner)
+		return;
+	if (!superuser() && !is_member_of_role(GetUserId(), owner))
+		return;
+	target = acl_target(classid, newoid);
+	if (target == NULL)
+		return;
+	prev = ebr_save_internal();
+	ebr_set_internal(true);
+	ebr_exec(psprintf("ALTER %s OWNER TO %s", target,
+					  quote_identifier(GetUserNameFromId(owner, false))), 0);
+	ebr_restore_internal(prev);
 }
 
 /* Make the grants on p_to match the grants on p_from (owners' own entries excluded). */
@@ -778,26 +884,30 @@ on_new_version(Oid classid, Oid objid)
 	(void) DirectFunctionCall2(ebr_invalidate_plans, ObjectIdGetDatum(classid), ObjectIdGetDatum(cv));
 	copy_acl(classid, cv, objid);
 	/* an actualized editioning view is an editioning view (E08: USER_EDITIONING_VIEWS_AE) */
-	evflag = GetConfigOption("ebr.editioning_view", true, false);
+	evflag = ebr_private_get("ebr.editioning_view");
 	if (classid == RelationRelationId && !(evflag != NULL && strcmp(evflag, "on") == 0) &&
 		ebr_qbool("SELECT to_regclass('ebr.editioning_view') IS NOT NULL", 0) &&
 		ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.editioning_view WHERE view_oid = $1::oid)"
 				  " AND NOT EXISTS (SELECT 1 FROM ebr.editioning_view WHERE view_oid = $2::oid)", 2, oidstr(cv), oidstr(objid)))
-		ebr_qexec("SELECT ebr._register_editioning_view($1::oid, (SELECT read_only FROM ebr.editioning_view WHERE view_oid = $2::oid))",
-				  2, oidstr(objid), oidstr(cv));
+	{
+		bool		read_only = ebr_qbool("SELECT read_only FROM ebr.editioning_view WHERE view_oid = $1::oid", 1, oidstr(cv));
+
+		(void) DirectFunctionCall2(ebr_register_editioning_view_sql,
+								   ObjectIdGetDatum(objid), BoolGetDatum(read_only));
+	}
 	rebind_dependents(classid, cv, objid);
 }
 
 #define EARLY_BOUND_SQL \
 	"SELECT DISTINCT x.classid, x.objid FROM (" \
 	"  SELECT 'pg_class'::regclass::oid AS classid, rw.ev_class AS objid" \
-	"  FROM pg_depend d JOIN pg_rewrite rw ON d.classid = 'pg_rewrite'::regclass AND rw.oid = d.objid" \
-	"  JOIN pg_class c ON c.oid = rw.ev_class AND c.relkind = 'v'" \
+	"  FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_rewrite rw ON d.classid = 'pg_rewrite'::regclass AND rw.oid = d.objid" \
+	"  JOIN pg_catalog.pg_class c ON c.oid = rw.ev_class AND c.relkind = 'v'" \
 	"  WHERE d.refclassid = $1::oid AND d.refobjid = $2::oid AND d.deptype = 'n'" \
 	"    AND NOT ($1::oid = 'pg_class'::regclass AND rw.ev_class = $2::oid)" \
 	"  UNION ALL" \
 	"  SELECT 'pg_proc'::regclass, p.oid" \
-	"  FROM pg_depend d JOIN pg_proc p ON d.classid = 'pg_proc'::regclass AND p.oid = d.objid" \
+	"  FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_proc p ON d.classid = 'pg_proc'::regclass AND p.oid = d.objid" \
 	"  WHERE d.refclassid = $1::oid AND d.refobjid = $2::oid AND d.deptype = 'n' AND p.prosqlbody IS NOT NULL" \
 	") x" \
 	" WHERE ebr._is_editioned(x.classid, x.objid) AND NOT ebr._is_marker(x.classid, x.objid)"
@@ -833,6 +943,7 @@ rebind_step(void *arg)
 
 	exec_in_edition(definition_sql(s->classid, s->objid, s->target, s->render_edition, s->replace),
 					s->exec_edition, s->exec_home);
+	ebr_reown_in_layer(s->classid, s->objid, s->target);
 }
 
 static void
@@ -909,20 +1020,22 @@ rebind_dependents(Oid classid, Oid old_oid, Oid new_oid)
 		char	   *chain_arg = ebr_array_arg(chain);
 
 		foreach(lc, ebr_qrows("SELECT tv.version_id::text, tv.edition_name, tv.table_oid::oid::text, tv.trigger_name::text"
-							  " FROM ebr.trigger_version tv JOIN pg_trigger tg ON tg.oid = tv.trigger_oid"
+							  " FROM ebr.trigger_version tv JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
 							  " WHERE tg.tgfoid = $1::oid AND tv.kind = 'regular' AND NOT tv.nonexistent",
 							  1, oidstr(old_oid)))
 		{
 			char	  **t = (char **) lfirst(lc);
 
 			if (t[1] != NULL && ebr_list_has(below, t[1]))
-				ebr_qexec("SELECT ebr._rebind_trigger($1::integer, $2, $3)", 3, t[0], t[1], old_ed);
+				(void) DirectFunctionCall3(ebr_rebind_trigger_sql, Int32GetDatum(atoi(t[0])),
+										   CStringGetTextDatum(t[1]), CStringGetTextDatum(old_ed));
 			else if (t[1] != NULL && ebr_list_has(chain, t[1]) &&
 					 ebr_qbool("SELECT $1::integer = (SELECT t.version_id FROM ebr.trigger_version t"
 							   "  JOIN unnest(" EBR_SPLIT("$2") ") WITH ORDINALITY c(ed, i) ON c.ed = t.edition_name"
 							   "  WHERE t.table_oid = $3::oid AND t.trigger_name = $4::name AND t.kind = 'regular'"
 							   "  ORDER BY c.i LIMIT 1)", 4, t[0], chain_arg, t[2], t[3]))
-				ebr_qexec("SELECT ebr._rebind_trigger($1::integer, $2, $3)", 3, t[0], new_ed, old_ed);
+				(void) DirectFunctionCall3(ebr_rebind_trigger_sql, Int32GetDatum(atoi(t[0])),
+										   CStringGetTextDatum(new_ed), CStringGetTextDatum(old_ed));
 		}
 	}
 }
@@ -1009,6 +1122,16 @@ ebr_argtypes_sql(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(PG_ARGISNULL(0) ? "" : argtypes(PG_GETARG_OID(0))));
 }
 
+PG_FUNCTION_INFO_V1(ebr_format_type_sql);
+Datum
+ebr_format_type_sql(PG_FUNCTION_ARGS)
+{
+	if (PG_ARGISNULL(0))
+		PG_RETURN_NULL();
+	PG_RETURN_TEXT_P(cstring_to_text(format_type_extended(PG_GETARG_OID(0), -1,
+									 FORMAT_TYPE_ALLOW_INVALID | FORMAT_TYPE_FORCE_QUALIFY)));
+}
+
 PG_FUNCTION_INFO_V1(ebr_find_in_layer_sql);
 Datum
 ebr_find_in_layer_sql(PG_FUNCTION_ARGS)
@@ -1037,7 +1160,7 @@ ebr_is_marker_sql(PG_FUNCTION_ARGS)
 {
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		PG_RETURN_BOOL(false);
-	PG_RETURN_BOOL(is_marker(PG_GETARG_OID(0), PG_GETARG_OID(1)));
+	PG_RETURN_BOOL(is_marker(PG_GETARG_OID(0), PG_GETARG_OID(1), false));
 }
 
 PG_FUNCTION_INFO_V1(ebr_visible_version_sql);
@@ -1188,6 +1311,7 @@ object_command(const char *kind, const char *name, bool drop)
 			return;
 		}
 		ebr_exec(definition_sql(classid, objid, target, edition, false), 0);
+		ebr_reown_in_layer(classid, objid, target);
 		return;
 	}
 	if (nsp != NULL && target != NULL && strcmp(nsp, target) == 0)
@@ -1247,7 +1371,7 @@ Datum
 ebr_check_noneditioned_proc(PG_FUNCTION_ARGS)
 {
 	Oid			proc = OID_ARG(0);
-	char	   *dep = ebr_qtext("SELECT pg_describe_object(d.refclassid, d.refobjid, 0) FROM pg_depend d"
+	char	   *dep = ebr_qtext("SELECT pg_describe_object(d.refclassid, d.refobjid, 0) FROM pg_catalog.pg_depend d"
 								" WHERE d.classid = 'pg_proc'::regclass AND d.objid = $1::oid AND d.deptype = 'n'"
 								"   AND ebr._is_editioned(d.refclassid, d.refobjid) LIMIT 1", 1, oidstr(proc));
 
@@ -1369,7 +1493,13 @@ ebr_find_in_layer(const char *layer, const char *cls, const char *name, const ch
 bool
 ebr_is_marker(Oid classid, Oid objid)
 {
-	return is_marker(classid, objid);
+	return is_marker(classid, objid, false);
+}
+
+bool
+ebr_is_dropped_marker(Oid classid, Oid objid)
+{
+	return is_marker(classid, objid, true);
 }
 
 bool
