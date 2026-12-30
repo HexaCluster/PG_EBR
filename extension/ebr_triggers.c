@@ -9,6 +9,7 @@
 #include <ctype.h>
 
 #include "access/htup_details.h"
+#include "catalog/partition.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_proc.h"
 #include "commands/trigger.h"
@@ -306,15 +307,72 @@ trigger_ordering(const char *table, const char *logical, const char *edition, co
 	return o;
 }
 
+/*
+ * ENABLE / DISABLE state of a trigger and, on a partitioned table, of its clones on the partitions,
+ * which can each have their own. The trigger itself comes first, then the levels in order.
+ */
+List *
+ebr_trigger_states(Oid trigger)
+{
+	return ebr_qrows("WITH RECURSIVE t(oid, rel, state, depth) AS ("
+					 "  SELECT oid, tgrelid, tgenabled, 0 FROM pg_catalog.pg_trigger WHERE oid = $1::oid"
+					 "  UNION ALL"
+					 "  SELECT c.oid, c.tgrelid, c.tgenabled, t.depth + 1 FROM pg_catalog.pg_trigger c JOIN t ON c.tgparentid = t.oid)"
+					 " SELECT rel::text, state::text FROM t ORDER BY depth, rel", 1, oidstr(trigger));
+}
+
+/* Give the states saved from another version to trigger name, just created, and to its clones. */
+void
+ebr_restore_trigger_states(List *states, const char *name)
+{
+	const char *top = "O";
+	ListCell   *lc;
+
+	foreach(lc, states)
+	{
+		char	  **r = (char **) lfirst(lc);
+		bool		first = lc == list_head(states);
+
+		if (streq(r[1], top))
+			continue;
+		/* without ONLY, the partitions follow */
+		ebr_exec(psprintf("ALTER TABLE %s%s %s TRIGGER %s", first ? "" : "ONLY ", regclass_text(stroid(r[0])),
+						  streq(r[1], "O") ? "ENABLE" : streq(r[1], "D") ? "DISABLE" :
+						  streq(r[1], "R") ? "ENABLE REPLICA" : "ENABLE ALWAYS", qi(name)), 0);
+		if (first)
+			top = r[1];
+	}
+}
+
+/*
+ * The table that carries the versions of logical trigger name for relid: relid itself or, when it
+ * is a partition, the partitioned table above it that has the trigger. InvalidOid when none.
+ */
+Oid
+ebr_trigger_table(Oid relid, const char *name)
+{
+	List	   *rels = list_make1_oid(relid);
+	ListCell   *lc;
+
+	if (OidIsValid(relid) && get_rel_relispartition(relid))
+		rels = list_concat(rels, get_partition_ancestors(relid));
+	foreach(lc, rels)
+		if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version WHERE table_oid = $1::oid::regclass AND trigger_name = $2::name)",
+					  2, oidstr(lfirst_oid(lc)), name))
+			return lfirst_oid(lc);
+	return InvalidOid;
+}
+
 /* Make physical trigger p_trigger the p_kind version of its logical trigger in p_edition. */
 static char *
 version_trigger(Oid trigger, const char *edition, const char *kind, bool replace, const char *logical_arg)
 {
 	char	   *prev = ebr_save_internal();
-	char	  **t = ebr_qrow("SELECT tg.tgname, tg.tgrelid::text, c.relname, c.relkind::text, n.nspname, tg.tgenabled::text, tg.tgfoid::text"
+	char	  **t = ebr_qrow("SELECT tg.tgname, tg.tgrelid::text, c.relname, c.relkind::text, n.nspname, tg.tgfoid::text"
 							 " FROM pg_catalog.pg_trigger tg JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
 							 " WHERE tg.oid = $1::oid", 1, oidstr(trigger));
-	char	   *tgname, *tgrelid, *relname, *relkind, *nspname, *tgenabled, *tgfoid;
+	char	   *tgname, *tgrelid, *relname, *relkind, *nspname, *tgfoid;
+	List	   *states;
 	const char *logical;
 	char	  **existing;
 	char	   *physical;
@@ -330,15 +388,15 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 	 * permission error (or expose an ambiguous dispatch context). */
 	if (!streq(kind, "regular") && !superuser() &&
 		!ebr_qbool("SELECT pg_has_role($1::oid, p.proowner, 'MEMBER') FROM pg_catalog.pg_proc p WHERE p.oid = $2::oid",
-				   2, oidstr(GetUserId()), oidstr((Oid) strtoul(t[6], NULL, 10))))
+				   2, oidstr(GetUserId()), oidstr((Oid) strtoul(t[5], NULL, 10))))
 		ebr_raise("42501", NULL, NULL, "permission denied to pin this crossedition trigger function");
 	tgname = t[0];
 	tgrelid = t[1];
 	relname = t[2];
 	relkind = t[3];
 	nspname = t[4];
-	tgenabled = t[5];
-	tgfoid = t[6];
+	tgfoid = t[5];
+	states = ebr_trigger_states(trigger);
 	logical = logical_arg ? logical_arg : tgname;
 	table = regclass_text((Oid) strtoul(tgrelid, NULL, 10));
 	if (!streq(kind, "regular") && !(streq(relkind, "r") || streq(relkind, "p")))
@@ -372,10 +430,7 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 	internal_on();
 	ebr_exec(psprintf("DROP TRIGGER %s ON %s", qi(tgname), table), 0);
 	ebr_exec(def, 0);
-	if (!streq(tgenabled, "O"))
-		ebr_exec(psprintf("ALTER TABLE %s %s TRIGGER %s", table,
-						   streq(tgenabled, "D") ? "DISABLE" : streq(tgenabled, "R") ? "ENABLE REPLICA" : "ENABLE ALWAYS",
-						   qi(physical)), 0);
+	ebr_restore_trigger_states(states, physical);
 	ebr_restore_internal(prev);
 	ebr_qexec("UPDATE ebr.trigger_version SET trigger_oid = (SELECT oid FROM pg_catalog.pg_trigger WHERE tgrelid = $1::oid AND tgname = $2::name)"
 			  " WHERE version_id = $3::integer", 3, tgrelid, physical, id);
@@ -444,7 +499,7 @@ rebind_trigger(const char *version, const char *edition, const char *render_edit
 	char	   *id;
 	char	   *physical;
 	char	   *def;
-	char	   *tgenabled;
+	List	   *states;
 	char	   *ev_name;
 	char	   *kind;
 	bool		in_place;
@@ -453,8 +508,7 @@ rebind_trigger(const char *version, const char *edition, const char *render_edit
 		elog(ERROR, "pg_ebr: trigger version %s not found", S(version));
 	ev_name = v[8];
 	kind = v[9];
-	tgenabled = v[7] != NULL ?
-		ebr_qtext("SELECT tgenabled::text FROM pg_catalog.pg_trigger WHERE oid = $1::oid", 1, v[7]) : NULL;
+	states = ebr_trigger_states(stroid(v[7]));
 	ebr_registry_write_on();
 	in_place = streq(v[1], edition);
 	prev_path = ebr_push_path(render_edition, v[4]);
@@ -483,10 +537,7 @@ rebind_trigger(const char *version, const char *edition, const char *render_edit
 	prev_path = ebr_push_path(edition, v[4]);
 	ebr_exec(def, 0);
 	ebr_pop_path(prev_path);
-	if (tgenabled != NULL && !streq(tgenabled, "O"))
-		ebr_exec(psprintf("ALTER TABLE %s %s TRIGGER %s", regclass_text((Oid) strtoul(v[6], NULL, 10)),
-						  streq(tgenabled, "D") ? "DISABLE" : streq(tgenabled, "R") ? "ENABLE REPLICA" : "ENABLE ALWAYS",
-						  qi(physical)), 0);
+	ebr_restore_trigger_states(states, physical);
 	ebr_restore_internal(prev);
 	ebr_qexec("UPDATE ebr.trigger_version SET trigger_oid = (SELECT oid FROM pg_catalog.pg_trigger WHERE tgrelid = $1::oid AND tgname = $2::name)"
 			  " WHERE version_id = $3::integer", 3, v[6], physical, id);
@@ -699,7 +750,8 @@ ebr_set_trigger_enabled(PG_FUNCTION_ARGS)
 	Oid			table = OID_ARG(1);
 	bool		enabled = !PG_ARGISNULL(2) && PG_GETARG_BOOL(2);
 	char	   *prev = ebr_save_internal();
-	char	  **v = nearest_version(table, trigger, cur);
+	Oid			owner = trigger ? ebr_trigger_table(table, trigger) : InvalidOid;	/* a parent of a partition */
+	char	  **v = nearest_version(owner, trigger, cur);
 	char	   *physical;
 
 	if (v == NULL || streq(v[3], "true"))
@@ -712,7 +764,7 @@ ebr_set_trigger_enabled(PG_FUNCTION_ARGS)
 		rebind_trigger(v[0], cur, v[1]);
 		physical = ebr_qtext("SELECT physical_name FROM ebr.trigger_version"
 							 " WHERE table_oid = $1::oid::regclass AND trigger_name = $2::name AND edition_name = $3",
-							 3, oidstr(table), trigger, cur);
+							 3, oidstr(owner), trigger, cur);
 	}
 	internal_on();
 	ebr_exec(psprintf("ALTER TABLE %s %s TRIGGER %s", regclass_text(table), enabled ? "ENABLE" : "DISABLE", qi(physical)), 0);
@@ -741,6 +793,7 @@ ebr_after_enable(PG_FUNCTION_ARGS)
 		PG_RETURN_VOID();
 	foreach(lc, ebr_qlist("SELECT tg.oid::text FROM pg_catalog.pg_trigger tg JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid"
 						  " WHERE c.relnamespace = $1::text::regnamespace AND c.relkind IN ('r', 'p', 'f') AND NOT tg.tgisinternal"
+						  "   AND tg.tgparentid = 0"	/* PostgreSQL clones the trigger of a partitioned table itself */
 						  "   AND NOT EXISTS (SELECT 1 FROM ebr.noneditionable ne WHERE ne.object_class = 'trigger'"
 						  "                   AND ne.schema_name = $1::name AND ne.table_name = c.relname AND ne.object_name = tg.tgname)"
 						  " ORDER BY tg.oid", 1, schema))

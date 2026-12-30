@@ -872,6 +872,7 @@ ebr_prepare_uninstall(PG_FUNCTION_ARGS)
 				ereport(NOTICE, (errmsg_internal("pg_ebr: trigger %s is kept as \"%s\" to keep its FOLLOWS / PRECEDES order", k[1], v[3])));
 
 			ebr_exec(def, 0);
+			ebr_restore_trigger_states(ebr_trigger_states(stroid(v[2])), v[3] ? v[3] : k[1]);
 			ebr_pop_path(prev_path);
 		}
 	}
@@ -1035,8 +1036,9 @@ ebr_trigger_for_alter(PG_FUNCTION_ARGS)
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		PG_RETURN_NULL();
-	table = psprintf("%u", PG_GETARG_OID(0));
 	trigger = pstrdup(NameStr(*PG_GETARG_NAME(1)));
+	/* a partition: the trigger is on a parent, its physical name is the same on the partition */
+	table = psprintf("%u", ebr_trigger_table(PG_GETARG_OID(0), trigger));
 	v = ebr_qrow("SELECT version_id::text, nonexistent::text, edition_name, physical_name::text FROM (" VISIBLE_TRIGGER_SQL ") v",
 				 3, table, trigger, cur);
 	if (v == NULL || v[0] == NULL || streq(v[1], "true"))

@@ -187,6 +187,8 @@ Simple catalog lookups use the system caches. Catalog queries and rendering run 
 - Single-row statements: 0.57.
 - The first design did this check in PL/pgSQL, at 12 to 18 microseconds per row and version. That is why the library exists.
 
+**Partitioned tables.** PostgreSQL copies a row trigger, with its `WHEN` condition, on every partition, present or future. Only the trigger of the partitioned table is recorded as a version. A partition can have it disabled: this is kept when the trigger is versioned or copied into an edition, and `ALTER TABLE partition ENABLE / DISABLE TRIGGER t` accepts the logical name.
+
 ## 7b. Hooks (existing PostgreSQL hooks)
 
 The library installs two hooks. They are active while `ebr.hooks` is on, which is the default; the setting is superuser-only. Load the library in every session with `shared_preload_libraries` (or `session_preload_libraries`) so they apply from the first statement. The hooks:
@@ -239,7 +241,7 @@ From then on the object is not editioned:
 - Only one editioning view per table per edition.
 - Read-only mode is per edition, implemented as an `INSTEAD OF` guard.
 - Statement triggers on the view are native PostgreSQL and fire only for DML through it.
-- **Row triggers on the view (R-21, D-028).** PostgreSQL refuses row-level BEFORE / AFTER triggers on views, so the ProcessUtility hook catches `CREATE [OR REPLACE] TRIGGER ... ON <editioning view> FOR EACH ROW` and creates the trigger on the base table. That table trigger runs the C wrapper `ebr._ev_trigger` with the user's function and arguments, and is an ordinary, editioned trigger version marked with the view's name.
+- **Row triggers on the view (R-21, D-028).** PostgreSQL refuses row-level BEFORE / AFTER triggers on views, so the ProcessUtility hook catches `CREATE [OR REPLACE] TRIGGER ... ON <editioning view> FOR EACH ROW` and creates the trigger on the base table. That table trigger runs the C wrapper `ebr._ev_trigger` with the user's function and arguments, and is an ordinary, editioned trigger version marked with the view's name. On a partitioned table PostgreSQL clones it on each partition: the wrapper finds the version from the trigger it was cloned from, and the columns by name, since their positions can differ.
   - It fires only for DML through the view: the ExecutorStart hook finds the view that each `ModifyTable` node of the plan writes through (the main statement and each `WITH` clause), and the library follows the node being executed; the ExecutorFinish hook covers the functions of AFTER triggers. A view counts when its permission info carries INSERT, UPDATE or DELETE; a view read in FROM does not.
   - The wrapper converts the row to the view's columns, using the mapping from the view's `_RETURN` rule. It calls the user's function with the view as `TG_TABLE_NAME` and the logical trigger name as `TG_NAME`, and writes the changes back over the table row. Columns outside the view are kept, and NULL skips the row.
   - `DROP TRIGGER name ON view` drops the version of the current edition.

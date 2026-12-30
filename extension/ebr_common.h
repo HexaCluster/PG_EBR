@@ -84,6 +84,9 @@ extern List *ebr_chain_layers(const char *edition, const char *home);
 extern char *ebr_build_path(const char *edition, const char *home, const char *tail);
 
 /* Layers, local settings, subtransactions. */
+extern List *ebr_trigger_states(Oid trigger);
+extern void ebr_restore_trigger_states(List *states, const char *name);
+extern Oid	ebr_trigger_table(Oid relid, const char *name);
 extern bool ebr_layer_info(const char *nsp, char **schema, char **edition);
 extern char *ebr_layer_of(const char *schema, const char *edition);
 extern void ebr_set_local(const char *name, const char *value);

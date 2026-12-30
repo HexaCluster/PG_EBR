@@ -37,9 +37,12 @@
  */
 #include "postgres.h"
 
+#include "access/genam.h"
 #include "access/relation.h"
+#include "catalog/indexing.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaddress.h"
+#include "catalog/pg_aggregate.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_trigger.h"
 #include "catalog/pg_namespace.h"
@@ -72,6 +75,7 @@
 #include "tcop/utility.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
@@ -507,6 +511,7 @@ refresh_session(void)
 }
 
 static Oid	dml_via_view(Oid table, const char *ev_name);
+static Oid	root_trigger(Oid trigger, Oid *table);
 
 PG_FUNCTION_INFO_V1(ebr_trigger_fires);
 
@@ -1291,6 +1296,82 @@ to_table_tuple(HeapTuple base, HeapTuple vt, TupleDesc tdesc, TupleDesc vdesc, i
 	return heap_form_tuple(tdesc, tv, tn);
 }
 
+/* The trigger that a trigger of a partition was cloned from (itself otherwise), and its table. */
+static Oid
+root_trigger(Oid trigger, Oid *table)
+{
+	Relation	rel = table_open(TriggerRelationId, AccessShareLock);
+
+	for (;;)
+	{
+		ScanKeyData key;
+		SysScanDesc scan;
+		HeapTuple	tup;
+		Oid			parent = InvalidOid;
+
+		ScanKeyInit(&key, Anum_pg_trigger_oid, BTEqualStrategyNumber, F_OIDEQ, ObjectIdGetDatum(trigger));
+		scan = systable_beginscan(rel, TriggerOidIndexId, true, NULL, 1, &key);
+		tup = systable_getnext(scan);
+		if (HeapTupleIsValid(tup))
+		{
+			parent = ((Form_pg_trigger) GETSTRUCT(tup))->tgparentid;
+			if (table != NULL)
+				*table = ((Form_pg_trigger) GETSTRUCT(tup))->tgrelid;
+		}
+		systable_endscan(scan);
+		if (!OidIsValid(parent))
+			break;
+		trigger = parent;
+	}
+	table_close(rel, AccessShareLock);
+	return trigger;
+}
+
+/* Kept in fn_extra by ebr._ev_trigger while a statement runs. */
+typedef struct EvTriggerState
+{
+	Oid			trigger;
+	Oid			root;			/* the trigger created on the base table of the view */
+	Oid			table;			/* that base table */
+	AttrNumber *columns;		/* its columns -> those of the partition; NULL when not a partition */
+} EvTriggerState;
+
+static EvTriggerState *
+ev_trigger_state(FmgrInfo *flinfo, Trigger *tg, Relation rel)
+{
+	EvTriggerState *st = (EvTriggerState *) flinfo->fn_extra;
+
+	if (st != NULL && st->trigger == tg->tgoid)
+		return st;
+	st = MemoryContextAllocZero(flinfo->fn_mcxt, sizeof(EvTriggerState));
+	st->root = tg->tgoid;
+	st->table = RelationGetRelid(rel);
+	if (rel->rd_rel->relispartition)
+		st->root = root_trigger(tg->tgoid, &st->table);
+	if (st->table != RelationGetRelid(rel))
+	{
+		HeapTuple	tup = SearchSysCache1(RELOID, ObjectIdGetDatum(st->table));
+		int			natts;
+
+		if (!HeapTupleIsValid(tup))
+			elog(ERROR, "cache lookup failed for relation %u", st->table);
+		natts = ((Form_pg_class) GETSTRUCT(tup))->relnatts;
+		ReleaseSysCache(tup);
+		/* the columns of a partition have the same names, not always the same positions */
+		st->columns = MemoryContextAllocZero(flinfo->fn_mcxt, sizeof(AttrNumber) * (natts + 1));
+		for (int i = 1; i <= natts; i++)
+		{
+			char	   *name = get_attname(st->table, i, true);
+
+			if (name != NULL)
+				st->columns[i] = get_attnum(RelationGetRelid(rel), name);
+		}
+	}
+	st->trigger = tg->tgoid;
+	flinfo->fn_extra = st;
+	return st;
+}
+
 /*
  * ebr._ev_trigger(): wrapper on the base table for a row trigger declared on an editioning view.
  * tgargs[0] is the user's trigger function (regprocedure text), the rest are the user's
@@ -1304,7 +1385,7 @@ ebr_ev_trigger(PG_FUNCTION_ARGS)
 {
 	TriggerData *td = (TriggerData *) fcinfo->context;
 	Trigger    *tg;
-	Oid			table;
+	EvTriggerState *st;
 	Oid			view;
 	Relation	vrel;
 	TupleDesc	tdesc;
@@ -1323,13 +1404,13 @@ ebr_ev_trigger(PG_FUNCTION_ARGS)
 	if (!CALLED_AS_TRIGGER(fcinfo) || !TRIGGER_FIRED_FOR_ROW(td->tg_event))
 		elog(ERROR, "ebr._ev_trigger: not called as a row trigger");
 	tg = td->tg_trigger;
-	table = RelationGetRelid(td->tg_relation);
+	st = ev_trigger_state(fcinfo->flinfo, tg, td->tg_relation);
 
 	/* the logical trigger name, from the registry (physical names carry the edition) */
 	vtg = *tg;
 	ensure_cache();
 	for (int i = 0; i < n_versions; i++)
-		if (versions[i].trigger_oid == tg->tgoid)
+		if (versions[i].trigger_oid == st->root)
 		{
 			if (versions[i].ev_name != NULL && !versions[i].nonexistent)
 			{
@@ -1341,7 +1422,7 @@ ebr_ev_trigger(PG_FUNCTION_ARGS)
 			vtg.tgname = MemoryContextStrdup(caller, versions[i].name);
 			break;
 		}
-	view = dml_via_view(table, ev_name);
+	view = dml_via_view(st->table, ev_name);
 	if (!OidIsValid(view) || tg->tgnargs < 1)
 		elog(ERROR, "ebr._ev_trigger: not fired through an editioning view");
 
@@ -1349,6 +1430,9 @@ ebr_ev_trigger(PG_FUNCTION_ARGS)
 	tdesc = RelationGetDescr(td->tg_relation);
 	vdesc = RelationGetDescr(vrel);
 	map = ev_map(vrel);
+	if (st->columns != NULL)
+		for (int i = 1; i <= vdesc->natts; i++)
+			map[i] = map[i] > 0 ? st->columns[map[i]] : 0;
 
 	vtd = *td;
 	vtd.tg_relation = vrel;
@@ -1562,7 +1646,8 @@ route_alter_table(AlterTableStmt *stmt)
 			cmd->subtype == AT_EnableTrigUser || cmd->subtype == AT_DisableTrigUser)
 		{
 			bool		registered = ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version"
-											   " WHERE table_oid = $1::oid AND trigger_oid IS NOT NULL)",
+											   " WHERE table_oid IN (SELECT $1::oid UNION ALL SELECT relid FROM pg_catalog.pg_partition_ancestors($1::oid))"
+											   " AND trigger_oid IS NOT NULL)",
 											   1, psprintf("%u", relid));
 
 			/* ALL and USER would cross physical edition boundaries without a
@@ -1584,7 +1669,7 @@ route_alter_table(AlterTableStmt *stmt)
 				 * altered natively only when it belongs to the session edition;
 				 * otherwise force the per-edition logical API. */
 				char	   *owner = ebr_qtext("SELECT edition_name FROM ebr.trigger_version WHERE trigger_oid = $1::oid LIMIT 1",
-											 1, psprintf("%u", trigger_oid));
+											 1, psprintf("%u", root_trigger(trigger_oid, NULL)));
 
 				if (owner != NULL)
 				{

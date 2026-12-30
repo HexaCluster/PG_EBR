@@ -1,0 +1,220 @@
+-- Row triggers and editioning views on partitioned tables. PostgreSQL clones the row triggers of a
+-- partitioned table on each partition: only the trigger of the table itself is a version.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+SET search_path = hr;
+SET
+CREATE TABLE m (id int PRIMARY KEY, dropped int, amount int, seen text) PARTITION BY RANGE (id);
+CREATE TABLE
+ALTER TABLE m DROP COLUMN dropped;
+ALTER TABLE
+CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (100);
+CREATE TABLE
+-- other column positions, and one more level
+CREATE TABLE m2 (seen text, amount int, id int NOT NULL PRIMARY KEY) PARTITION BY RANGE (id);
+CREATE TABLE
+CREATE TABLE m2a (amount int, id int NOT NULL PRIMARY KEY, seen text);
+CREATE TABLE
+ALTER TABLE m2 ATTACH PARTITION m2a FOR VALUES FROM (100) TO (150);
+ALTER TABLE
+CREATE TABLE m2b PARTITION OF m2 FOR VALUES FROM (150) TO (200);
+CREATE TABLE
+ALTER TABLE m ATTACH PARTITION m2 FOR VALUES FROM (100) TO (200);
+ALTER TABLE
+CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.seen := 'base'; RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE TRIGGER tr BEFORE INSERT ON m FOR EACH ROW EXECUTE FUNCTION tf();
+CREATE TRIGGER
+ALTER TABLE m2b DISABLE TRIGGER tr;
+ALTER TABLE
+CREATE VIEW ebr_test.states AS
+SELECT tgrelid::regclass::text AS tab, tgname::text AS trg, tgenabled FROM pg_trigger tg JOIN pg_class c ON c.oid = tgrelid
+WHERE relnamespace = 'hr'::regnamespace AND NOT tgisinternal;
+CREATE VIEW
+CALL ebr.enable_editions('hr');
+CALL
+SELECT * FROM ebr_test.states ORDER BY 1, 2;
+ tab |     trg     | tgenabled 
+-----+-------------+-----------
+ m   | tr$ora$base | O
+ m1  | tr$ora$base | O
+ m2  | tr$ora$base | O
+ m2a | tr$ora$base | O
+ m2b | tr$ora$base | D
+(5 rows)
+
+SELECT ebr_test.eq((SELECT count(*)::int FROM ebr.trigger_version), 1, 'the clones are not versions');
+               eq                
+---------------------------------
+ ok: the clones are not versions
+(1 row)
+
+CALL ebr.set_edition('ora$base');
+CALL
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+CREATE OR REPLACE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.seen := 'v2'; RETURN NEW; END $$;
+CREATE FUNCTION
+INSERT INTO m (id) VALUES (1), (101), (151);
+INSERT 0 3
+CALL ebr.set_edition('ora$base');
+CALL
+INSERT INTO m (id) VALUES (2), (102), (152);
+INSERT 0 3
+SELECT ebr_test.eq((SELECT string_agg(id || ':' || coalesce(seen, '-'), ' ' ORDER BY id) FROM m),
+                   '1:v2 2:base 101:v2 102:base 151:- 152:-', 'each edition fires its version; the disabled partition stays so');
+                                 eq                                  
+---------------------------------------------------------------------
+ ok: each edition fires its version; the disabled partition stays so
+(1 row)
+
+-- a partition created, attached and detached after the schema was enabled
+CALL ebr.set_edition('v2');
+CALL
+CREATE TABLE m3 PARTITION OF m FOR VALUES FROM (200) TO (300);
+CREATE TABLE
+INSERT INTO m (id) VALUES (201);
+INSERT 0 1
+CREATE TABLE m4 (LIKE m);
+CREATE TABLE
+ALTER TABLE m ATTACH PARTITION m4 FOR VALUES FROM (300) TO (400);
+ALTER TABLE
+INSERT INTO m (id) VALUES (301);
+INSERT 0 1
+SELECT ebr_test.eq((SELECT string_agg(seen, ' ') FROM m WHERE id > 200), 'v2 v2', 'new partitions have the triggers');
+                  eq                  
+--------------------------------------
+ ok: new partitions have the triggers
+(1 row)
+
+ALTER TABLE m DETACH PARTITION m4;
+ALTER TABLE
+SELECT ebr_test.eq((SELECT count(*)::int FROM ebr_test.states WHERE tab = 'm4'), 0, 'a detached partition loses them');
+                 eq                  
+-------------------------------------
+ ok: a detached partition loses them
+(1 row)
+
+-- the logical name works on a partition too, for the current edition
+ALTER TABLE m1 DISABLE TRIGGER tr;
+ALTER TABLE
+SELECT * FROM ebr_test.states WHERE tab IN ('m', 'm1') ORDER BY 1, 2;
+ tab |     trg     | tgenabled 
+-----+-------------+-----------
+ m   | tr$ora$base | O
+ m   | tr$v2       | O
+ m1  | tr$ora$base | O
+ m1  | tr$v2       | D
+(4 rows)
+
+CALL ebr.set_trigger_enabled('tr', 'm1', true);
+CALL
+SELECT ebr_test.eq((SELECT tgenabled::text FROM ebr_test.states WHERE tab = 'm1' AND trg = 'tr$v2'), 'O', 'enabled again');
+        eq         
+-------------------
+ ok: enabled again
+(1 row)
+
+SELECT ebr_test.err('ALTER TABLE m1 DISABLE TRIGGER "tr$ora$base"', '55000', 'the version of another edition is protected on a partition', 'belongs to edition');
+                                                                               err                                                                               
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: the version of another edition is protected on a partition [55000] cannot alter trigger version tr$ora$base from edition v2: it belongs to edition ora$base
+(1 row)
+
+-- row triggers on an editioning view
+CREATE TABLE log (n int GENERATED ALWAYS AS IDENTITY, x text);
+CREATE TABLE
+CALL ebr.create_editioning_view('CREATE VIEW mv AS SELECT amount AS a, id FROM m');
+CALL
+CREATE FUNCTION evb() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; NEW.a := NEW.a * 2; RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE FUNCTION eva() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+  INSERT INTO log (x) VALUES (concat_ws(' ', TG_OP, TG_TABLE_NAME, TG_NAME, 'old', OLD.id, OLD.a, 'new', NEW.id, NEW.a)); RETURN NULL; END $$;
+CREATE FUNCTION
+CREATE TRIGGER evb BEFORE INSERT OR UPDATE OF a OR DELETE ON mv FOR EACH ROW EXECUTE FUNCTION evb();
+CREATE TRIGGER
+CREATE TRIGGER eva AFTER INSERT OR UPDATE OR DELETE ON mv FOR EACH ROW EXECUTE FUNCTION eva();
+CREATE TRIGGER
+INSERT INTO mv (id, a) VALUES (10, 1), (110, 2), (160, 3);
+INSERT 0 3
+UPDATE mv SET a = a + 1 WHERE id IN (10, 110, 160);
+UPDATE 3
+DELETE FROM mv WHERE id = 110;
+DELETE 1
+INSERT INTO m (id, amount) VALUES (11, 1), (111, 1);
+INSERT 0 2
+SELECT x FROM log ORDER BY n;
+                 x                  
+------------------------------------
+ INSERT mv eva old new 10 2
+ INSERT mv eva old new 110 4
+ INSERT mv eva old new 160 6
+ UPDATE mv eva old 10 2 new 10 6
+ UPDATE mv eva old 110 4 new 110 10
+ UPDATE mv eva old 160 6 new 160 14
+ DELETE mv eva old 110 10 new
+(7 rows)
+
+SELECT ebr_test.eq((SELECT string_agg(id || ':' || amount, ' ' ORDER BY id) FROM m WHERE amount IS NOT NULL),
+                   '10:6 11:1 111:1 160:14', 'changes of the BEFORE trigger reach the right columns; not fired by direct DML');
+                                         eq                                         
+------------------------------------------------------------------------------------
+ ok: changes of the BEFORE trigger reach the right columns; not fired by direct DML
+(1 row)
+
+-- crossedition triggers
+ALTER TABLE m ADD COLUMN cents int;
+ALTER TABLE
+CREATE FUNCTION xf() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.cents := NEW.amount * 100; RETURN NEW; END $$;
+CREATE FUNCTION
+CALL ebr.create_crossedition_trigger('forward', 'CREATE TRIGGER xt BEFORE INSERT OR UPDATE ON m FOR EACH ROW EXECUTE FUNCTION xf()');
+CALL
+CALL ebr.apply_crossedition_trigger('m', 'xt', 2);
+NOTICE:  crossedition trigger xt applied to 11 rows of m
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+INSERT INTO m (id, amount) VALUES (20, 5), (120, 6);
+INSERT 0 2
+SELECT ebr_test.eq((SELECT string_agg(id || ':' || cents, ' ' ORDER BY id) FROM m WHERE cents IS NOT NULL),
+                   '10:600 11:100 20:500 111:100 120:600 160:1400', 'applied to every partition, and fired from the parent edition');
+                                eq                                 
+-------------------------------------------------------------------
+ ok: applied to every partition, and fired from the parent edition
+(1 row)
+
+-- uninstall keeps the states of the partitions
+CALL ebr.drop_edition('v2', cascade => true);
+NOTICE:  drop cascades to 5 other objects
+CALL
+ALTER TABLE m DROP COLUMN cents;
+ALTER TABLE
+BEGIN;
+BEGIN
+CALL ebr.prepare_uninstall();
+NOTICE:  pg_ebr: ready for DROP EXTENSION; the application keeps the behaviour of edition ora$base
+CALL
+SELECT * FROM ebr_test.states ORDER BY 1, 2;
+ tab | trg | tgenabled 
+-----+-----+-----------
+ m   | tr  | O
+ m1  | tr  | O
+ m2  | tr  | O
+ m2a | tr  | O
+ m2b | tr  | D
+ m3  | tr  | O
+(6 rows)
+
+ROLLBACK;
+ROLLBACK
+DROP VIEW ebr_test.states;
+DROP VIEW
+RESET search_path;
+RESET
