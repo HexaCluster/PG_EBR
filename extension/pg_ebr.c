@@ -42,6 +42,7 @@
 #include "catalog/objectaddress.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_trigger.h"
+#include "catalog/pg_namespace.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "commands/extension.h"
@@ -1894,9 +1895,21 @@ typedef struct ResolveEntry
 static HTAB *resolve_cache = NULL;
 static char *resolve_path = NULL;
 static Oid	resolve_user = InvalidOid;
-static Oid *base_schemas = NULL;
-static int	base_schemas_cap = 0;
-static int	n_base_schemas = -1;
+static Oid	resolve_outer_user = InvalidOid;
+static uint64 resolve_auth_seen = 0;
+
+/* The enabled schemas and their layers. */
+typedef struct LayerEntry
+{
+	Oid			nsp;			/* hash key */
+	bool		is_base;		/* an enabled schema, where the root versions are */
+	bool		has_edition;
+	bool		in_chain;		/* set by layer_chain_load() */
+	char		edition[NAMEDATALEN];
+} LayerEntry;
+
+static HTAB *layer_cache = NULL;
+static bool layer_chain_loaded = false;
 
 /* Set by the invalidation callbacks. They can run at any point of a statement's analysis (each
  * lock taken reads the invalidation queue), so they never touch the cache itself: the statement
@@ -1928,7 +1941,12 @@ resolve_reset(void)
 		pfree(resolve_path);
 		resolve_path = NULL;
 	}
-	n_base_schemas = -1;
+	if (layer_cache != NULL)
+	{
+		hash_destroy(layer_cache);
+		layer_cache = NULL;
+	}
+	layer_chain_loaded = false;
 }
 
 static void
@@ -1949,16 +1967,22 @@ resolve_prepare(void)
 {
 	const char *path = namespace_search_path ? namespace_search_path : "";
 	HASHCTL		ctl;
-	char	   *arr;
-	char	   *tok;
-	char	   *save = NULL;
+	List	   *layers;
+	ListCell   *lc;
 
-	if (!resolve_stale && resolve_cache != NULL && resolve_path != NULL && n_base_schemas >= 0 &&
-		resolve_user == GetUserId() && strcmp(path, resolve_path) == 0)
+	if (!resolve_stale && resolve_cache != NULL && layer_cache != NULL && resolve_path != NULL &&
+		resolve_user == GetUserId() && resolve_outer_user == GetOuterUserId() &&
+		resolve_auth_seen == sess_auth_generation && strcmp(path, resolve_path) == 0)
 		return;
 	resolve_reset();
 	/* cleared before reading: an invalidation that arrives meanwhile sets it again */
 	resolve_stale = false;
+	resolve_auth_seen = sess_auth_generation;
+	/* an error here leaves no cache */
+	layers = ebr_qrows("SELECT n.oid, s.schema_name, l.edition_name FROM pg_catalog.pg_namespace n"
+					   " LEFT JOIN ebr.enabled_schema s ON s.schema_name = n.nspname"
+					   " LEFT JOIN ebr.layer l ON l.layer_schema = n.nspname"
+					   " WHERE s.schema_name IS NOT NULL OR l.layer_schema IS NOT NULL", 0);
 	memset(&ctl, 0, sizeof(ctl));
 	ctl.keysize = sizeof(Oid) * 2;
 	ctl.entrysize = sizeof(ResolveEntry);
@@ -1966,32 +1990,63 @@ resolve_prepare(void)
 	resolve_cache = hash_create("pg_ebr resolve", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	resolve_path = MemoryContextStrdup(TopMemoryContext, path);
 	resolve_user = GetUserId();
-	arr = ebr_qtext("SELECT array_to_string(ebr._base_schema_oids(), ',')", 0);
-	if (base_schemas == NULL)
+	resolve_outer_user = GetOuterUserId();
+	ctl.keysize = sizeof(Oid);
+	ctl.entrysize = sizeof(LayerEntry);
+	layer_cache = hash_create("pg_ebr layers", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	foreach(lc, layers)
 	{
-		base_schemas_cap = 64;
-		base_schemas = MemoryContextAlloc(TopMemoryContext, sizeof(Oid) * base_schemas_cap);
+		char	  **row = (char **) lfirst(lc);
+		Oid			nsp = (Oid) strtoul(row[0], NULL, 10);
+		LayerEntry *layer = hash_search(layer_cache, &nsp, HASH_ENTER, NULL);
+
+		layer->is_base = row[1] != NULL;
+		layer->has_edition = row[2] != NULL;
+		layer->in_chain = false;
+		strlcpy(layer->edition, row[2] != NULL ? row[2] : "", NAMEDATALEN);
 	}
-	n_base_schemas = 0;
-	if (arr != NULL)
-		for (tok = strtok_r(arr, ",", &save); tok != NULL; tok = strtok_r(NULL, ",", &save))
-		{
-			if (n_base_schemas == base_schemas_cap)
-			{
-				base_schemas = repalloc(base_schemas, sizeof(Oid) * base_schemas_cap * 2);
-				base_schemas_cap *= 2;
-			}
-			base_schemas[n_base_schemas++] = (Oid) strtoul(tok, NULL, 10);
-		}
 }
 
-static bool
-in_base_schema(Oid nsp)
+/* Which layers belong to the current edition or its ancestors. Only done when a statement refers to
+ * a layer: with an inconsistent search_path ebr_current_edition() fails, but SELECT 1 must not. */
+static void
+layer_chain_load(void)
 {
-	for (int i = 0; i < n_base_schemas; i++)
-		if (base_schemas[i] == nsp)
-			return true;
-	return false;
+	List	   *chain = ebr_chain(ebr_current_edition());
+	HASH_SEQ_STATUS scan;
+	LayerEntry *layer;
+
+	hash_seq_init(&scan, layer_cache);
+	while ((layer = hash_seq_search(&scan)) != NULL)
+		layer->in_chain = layer->has_edition && ebr_list_has(chain, layer->edition);
+	layer_chain_loaded = true;
+}
+
+/*
+ * Is nsp an enabled schema, where a reference must be resolved to the version of the current
+ * edition? The name of a layer can only be used from its edition and from the descendants of it,
+ * which see its objects too.
+ */
+static bool
+reference_to_resolve(Oid nsp)
+{
+	LayerEntry *layer;
+
+	if (nsp == PG_CATALOG_NAMESPACE)
+		return false;
+	layer = hash_search(layer_cache, &nsp, HASH_FIND, NULL);
+	if (layer == NULL)
+		return false;
+	if (layer->has_edition)
+	{
+		if (!layer_chain_loaded || resolve_stale)
+			layer_chain_load();
+		if (!layer->in_chain)
+			ebr_raise("42501", "ORA-38802",
+					  "Use an unqualified name or switch to that edition with ebr.set_edition.",
+					  "cannot access edition %s from edition %s", layer->edition, ebr_current_edition());
+	}
+	return layer->is_base;
 }
 
 /* The visible version for (classid, objid); InvalidOid when it does not exist in this edition. */
@@ -2015,35 +2070,12 @@ visible_version(Oid classid, Oid objid)
 	return visible;
 }
 
-/* Explicit layer names are allowed only inside the current edition's ancestor chain.  Ancestor
- * layers remain visible for Oracle-style inheritance; descendants and unrelated editions do not. */
-static void
-check_reference_edition(Oid nsp)
-{
-	char	   *nspname = get_namespace_name(nsp);
-	char	   *schema;
-	char	   *edition;
-	char	   *current;
-	List	   *chain;
-
-	if (nspname == NULL || !ebr_layer_info(nspname, &schema, &edition) || edition == NULL)
-		return;
-	current = ebr_current_edition();
-	chain = ebr_chain(current);
-	if (!ebr_list_has(chain, edition))
-		ebr_raise("42501", "ORA-38802",
-				  "Use an unqualified name or switch to that edition with ebr.set_edition.",
-				  "cannot access edition %s from edition %s", edition, current);
-}
-
 static Oid
 swap_function(Oid funcid)
 {
-	Oid			nsp = get_func_namespace(funcid);
 	Oid			vis;
 
-	check_reference_edition(nsp);
-	if (!in_base_schema(nsp))
+	if (!reference_to_resolve(get_func_namespace(funcid)))
 		return funcid;
 	vis = visible_version(ProcedureRelationId, funcid);
 	if (vis == funcid)
@@ -2095,8 +2127,7 @@ resolve_query(Query *query)
 
 		if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_VIEW)
 			continue;
-		check_reference_edition(get_rel_namespace(rte->relid));
-		if (!in_base_schema(get_rel_namespace(rte->relid)))
+		if (!reference_to_resolve(get_rel_namespace(rte->relid)))
 			continue;
 		/*
 		 * The parser locked the relation this reference first resolved to (the root version);
@@ -2191,7 +2222,7 @@ ebr_post_parse_analyze(ParseState *pstate, Query *query, EBR_JUMBLE_CONST Jumble
 			pushed = true;
 		}
 		resolve_prepare();
-		if (n_base_schemas > 0)
+		if (hash_get_num_entries(layer_cache) > 0)
 			resolve_query(query);
 	}
 	PG_FINALLY();
