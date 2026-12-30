@@ -13,6 +13,7 @@
 #include "executor/spi.h"
 #include "miscadmin.h"
 #include "utils/resowner.h"
+#include "utils/varlena.h"
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "utils/builtins.h"
@@ -804,18 +805,56 @@ ebr_path_schemas(void)
 	return names;
 }
 
-/* Derived from search_path every time (D-003). */
+/* The entries of search_path as written, "$user" replaced: unlike ebr_path_schemas, schemas the
+ * current user may not use are kept. */
+static List *
+raw_path_schemas(void)
+{
+	char	   *raw = pstrdup(namespace_search_path ? namespace_search_path : "");
+	List	   *names = NIL;
+	List	   *out = NIL;
+	ListCell   *lc;
+
+	if (!SplitIdentifierString(raw, ',', &names))
+		return NIL;
+	foreach(lc, names)
+	{
+		char	   *name = (char *) lfirst(lc);
+
+		if (strcmp(name, "$user") == 0)
+			name = GetUserNameFromId(GetUserId(), true);
+		if (name != NULL)
+			out = lappend(out, name);
+	}
+	return out;
+}
+
+/*
+ * Derived from search_path every time (D-003): the edition of the first layer the session may use.
+ * PostgreSQL changes the current user while a SECURITY DEFINER function or a referential action
+ * runs, but that does not change the session's edition (Oracle R-06). So an edition is accepted
+ * when the current user or the user who issued the statement (the role set by SET ROLE) may use
+ * it, and the path is read as written: PostgreSQL drops from it the schemas that the function's or
+ * the table's owner has no USAGE on.
+ */
 char *
 ebr_current_edition(void)
 {
-	List	   *schemas = ebr_path_schemas();
-	char	   *v = ebr_qtext("SELECT l.edition_name FROM unnest(" EBR_SPLIT("$1") ") WITH ORDINALITY p(n, i) "
-							  "JOIN ebr.layer l ON l.layer_schema = p.n::name "
-							  "JOIN ebr.edition e ON e.edition_name = l.edition_name "
-							  "WHERE e.usable AND ebr._can_use_edition(l.edition_name) "
-							  "ORDER BY p.i LIMIT 1", 1, ebr_array_arg(schemas));
+	Oid			current = GetUserId();
+	Oid			outer = GetOuterUserId();
+	ListCell   *lc;
 
-	return v ? v : ebr_default_edition();
+	foreach(lc, ebr_qlist("SELECT l.edition_name FROM unnest(" EBR_SPLIT("$1") ") WITH ORDINALITY p(n, i) "
+						  "JOIN ebr.layer l ON l.layer_schema = p.n::name "
+						  "JOIN ebr.edition e ON e.edition_name = l.edition_name "
+						  "WHERE e.usable GROUP BY l.edition_name ORDER BY min(p.i)", 1, ebr_array_arg(raw_path_schemas())))
+	{
+		char	   *ed = (char *) lfirst(lc);
+
+		if (ebr_can_use_edition(current, ed) || (outer != current && ebr_can_use_edition(outer, ed)))
+			return ed;
+	}
+	return ebr_default_edition();
 }
 
 char *

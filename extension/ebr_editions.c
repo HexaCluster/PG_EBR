@@ -355,25 +355,32 @@ ebr_in_internal_sql(PG_FUNCTION_ARGS)
 
 /* The same authorization predicate is used by set_edition, search_path_for and
  * current_edition.  In particular, USE on a child does not authorize its parent. */
-static bool
-can_use_edition(const char *ed)
+bool
+ebr_can_use_edition(Oid user, const char *ed)
 {
+	char	   *u = psprintf("%u", user);
+
 	if (ed == NULL)
 		return false;
 	if (!ebr_qbool("SELECT usable FROM ebr.edition WHERE edition_name = $1", 1, ed))
 		return false;
-	if (superuser())
+	if (superuser_arg(user))
 		return true;
 	if (strcmp(ed, ebr_default_edition()) == 0)
 		return true;
-	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.role_default d WHERE d.edition_name = $1 "
-					"AND pg_catalog.pg_has_role(current_user, d.role_name, 'MEMBER'))", 1, ed))
+	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.role_default d JOIN pg_catalog.pg_roles r ON r.rolname = d.role_name "
+				  "WHERE d.edition_name = $1 AND pg_catalog.pg_has_role($2::oid, r.oid, 'MEMBER'))", 2, ed, u))
 		return true;
-	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.use_grant u WHERE u.edition_name = $1 "
-					"AND (u.grantee = 'public' OR (EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = u.grantee) "
-					"AND pg_catalog.pg_has_role(current_user, u.grantee, 'MEMBER'))))", 1, ed))
+	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.use_grant g LEFT JOIN pg_catalog.pg_roles r ON r.rolname = g.grantee "
+				  "WHERE g.edition_name = $1 AND (g.grantee = 'public' OR pg_catalog.pg_has_role($2::oid, r.oid, 'MEMBER')))", 2, ed, u))
 		return true;
 	return false;
+}
+
+static bool
+can_use_edition(const char *ed)
+{
+	return ebr_can_use_edition(GetUserId(), ed);
 }
 
 PG_FUNCTION_INFO_V1(ebr_can_use_edition_sql);

@@ -1,0 +1,117 @@
+-- The session's edition does not depend on the user PostgreSQL switches to while a SECURITY
+-- DEFINER function or a referential action runs (Oracle R-06, R-19).
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr AUTHORIZATION regress_ebr_dev;
+CREATE SCHEMA
+GRANT USAGE ON SCHEMA hr TO regress_ebr_app;
+GRANT
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE TABLE t (id int PRIMARY KEY);
+CREATE TABLE
+CREATE TABLE child (id int REFERENCES t ON DELETE CASCADE);
+CREATE TABLE
+CREATE TABLE log_ (n serial, msg text);
+CREATE TABLE
+ALTER TABLE t OWNER TO regress_ebr_dev;
+ALTER TABLE
+ALTER TABLE log_ OWNER TO regress_ebr_dev;
+ALTER TABLE
+GRANT ALL ON t, child, log_, log__n_seq TO regress_ebr_app;
+GRANT
+-- child belongs to a role that has no right at all on the edition or its layers
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'regress_ebr_other') THEN CREATE ROLE regress_ebr_other; END IF;
+END $$;
+DO
+GRANT USAGE ON SCHEMA hr TO regress_ebr_other;
+GRANT
+ALTER TABLE child OWNER TO regress_ebr_other;
+ALTER TABLE
+GRANT ALL ON log_, log__n_seq TO regress_ebr_other;
+GRANT
+CREATE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO hr.log_ (msg) VALUES (TG_TABLE_NAME || ' ' || TG_OP || ' base'); RETURN coalesce(NEW, OLD); END $$;
+CREATE FUNCTION
+CREATE TRIGGER t_audit BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION audit();
+CREATE TRIGGER
+CREATE TRIGGER c_audit BEFORE DELETE ON child FOR EACH ROW EXECUTE FUNCTION audit();
+CREATE TRIGGER
+CREATE FUNCTION add_dev(i int) RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN INSERT INTO hr.t VALUES (i); RETURN current_user || ' ' || ebr.current_edition(); END $$;
+CREATE FUNCTION
+CREATE FUNCTION who_other() RETURNS text LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN current_user || ' ' || ebr.current_edition(); END $$;
+CREATE FUNCTION
+ALTER FUNCTION add_dev(int) OWNER TO regress_ebr_dev;
+ALTER FUNCTION
+ALTER FUNCTION who_other() OWNER TO regress_ebr_other;
+ALTER FUNCTION
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.grant_use('v2', 'regress_ebr_app');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+CREATE OR REPLACE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO hr.log_ (msg) VALUES (TG_TABLE_NAME || ' ' || TG_OP || ' v2'); RETURN coalesce(NEW, OLD); END $$;
+CREATE FUNCTION
+GRANT EXECUTE ON FUNCTION audit() TO PUBLIC;
+GRANT
+SET ROLE regress_ebr_app;
+SET
+INSERT INTO t VALUES (1);
+INSERT 0 1
+SELECT ebr_test.eq(add_dev(2), 'regress_ebr_dev v2', 'edition inside a function of the schema owner');
+                        eq                         
+---------------------------------------------------
+ ok: edition inside a function of the schema owner
+(1 row)
+
+SELECT ebr_test.eq(hr.who_other(), 'regress_ebr_other v2', 'edition inside a function of a role without USE');
+                         eq                          
+-----------------------------------------------------
+ ok: edition inside a function of a role without USE
+(1 row)
+
+INSERT INTO child VALUES (1);
+INSERT 0 1
+DELETE FROM t WHERE id = 1;
+DELETE 1
+RESET ROLE;
+RESET
+SELECT ebr_test.eq((SELECT string_agg(msg, ', ' ORDER BY n) FROM log_), 't INSERT v2, t INSERT v2, child DELETE v2', 'direct, definer and cascaded DML fire the v2 triggers');
+                            eq                             
+-----------------------------------------------------------
+ ok: direct, definer and cascaded DML fire the v2 triggers
+(1 row)
+
+-- a path set by hand does not give an edition without USE
+CALL ebr.revoke_use('v2', 'regress_ebr_app');
+CALL
+SET ROLE regress_ebr_app;
+SET
+SELECT ebr_test.eq(ebr.current_edition(), 'ora$base', 'no USE: the path alone does not select v2');
+                      eq                       
+-----------------------------------------------
+ ok: no USE: the path alone does not select v2
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.set_edition('v2')$$, '42501', 'no USE: set_edition refused', 'permission denied');
+                                                     err                                                      
+--------------------------------------------------------------------------------------------------------------
+ ok: no USE: set_edition refused [42501] permission denied to use edition "v2" | Oracle equivalent: ORA-38802
+(1 row)
+
+RESET ROLE;
+RESET
+RESET search_path;
+RESET
+DROP SCHEMA hr CASCADE;
+NOTICE:  drop cascades to 6 other objects
+DROP SCHEMA
+DROP OWNED BY regress_ebr_other;
+DROP OWNED
+DROP ROLE regress_ebr_other;
+DROP ROLE

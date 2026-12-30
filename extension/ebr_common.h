@@ -73,6 +73,7 @@ extern bool ebr_is_effective_root(const char *edition);
 extern char *ebr_default_edition(void);
 extern char *ebr_current_edition(void);
 extern char *ebr_session_edition(void);
+extern bool ebr_can_use_edition(Oid user, const char *edition);
 extern List *ebr_path_schemas(void);
 extern void ebr_session_init(void);
 extern void ebr_set_session_edition(const char *edition);

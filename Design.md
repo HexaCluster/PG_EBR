@@ -48,7 +48,7 @@ app      employees (view), get_phone(), report()     <- root edition objects
 
 - **Inheritance:** an object is *actual* in the edition whose layer holds it and *inherited* by every edition below it. Name resolution takes the first match, so a session in v3 gets `get_phone()` v3, the employees view from v2, and `report()` from the root. This is exactly Oracle's rule R-10 for unqualified names.
 - **Session edition:** `ebr.set_edition('v3')` writes that `search_path` for every enabled schema, home schema first, and keeps entries that pg_ebr does not manage (such as `public`) at the end.
-- **Current edition:** `ebr.current_edition()` is always derived from `search_path`, never stored separately (D-003). The edition the session reports and the objects it actually uses therefore cannot disagree, even after a manual `SET search_path`.
+- **Current edition:** `ebr.current_edition()` is always derived from `search_path`, never stored separately (D-003). The edition the session reports and the objects it actually uses therefore cannot disagree, even after a manual `SET search_path`. The user who issued the statement needs USE on the edition; running a `SECURITY DEFINER` function or a referential action under another owner does not change it (D-035).
 - **Late binding:** PL/pgSQL and string-bodied SQL functions resolve names when they run. An inherited function running in v3 therefore calls the v3 versions of whatever it uses, as Oracle does.
 - **Root layer:** keeping the root edition's objects in `S` itself means enabling editions on an existing (for example migrated) schema moves nothing and breaks no existing reference. In plain PostgreSQL a schema-qualified name (`app.get_phone()`) would then always mean the root version. The post_parse_analyze hook (section 7b) makes such references follow the session's edition for functions, procedures and views; for types it remains limitation L-01.
 
@@ -362,6 +362,7 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | D-032 | FOLLOWS / PRECEDES encoded as sort keys in physical trigger names |
 | D-033 | NONEDITIONABLE objects registered by name, kept in the base schema, treated as non-editioned |
 | D-034 | The library's own queries run with `search_path = pg_catalog, pg_temp`; what depends on the caller's path is read in C before the query. DDL and the statements of a backfill keep the caller's path |
+| D-035 | The current edition is accepted for the current user or for the user who issued the statement, and `search_path` is read as written |
 
 ## 12. Limitations
 

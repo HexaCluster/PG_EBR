@@ -182,6 +182,7 @@ test session options; this is a test-only safeguard, not an extension setting.
 | `75` | One function attached to a crossedition and a regular trigger by two sessions at once |
 | `76` | Hooks: schema-qualified names stay in one edition while other sessions run DDL |
 | `77` | Internal queries ignore functions and operators of the caller's `search_path` |
+| `78` | The session keeps its edition in `SECURITY DEFINER` functions and referential actions |
 | `scripts/test_dump_restore.sh` | `pg_dump` then `pg_restore` into a new database; the restored database must behave identically |
 
 A result becomes an expected output only after review, through `scripts/accept.sh <test>`.  The script can promote reviewed changed or new outputs, but refuses raw failures, connection errors and incomplete pg_regress runs.
