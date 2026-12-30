@@ -1,0 +1,96 @@
+-- R-29: applying a forward crossedition trigger to existing rows also works when it is declared
+-- UPDATE OF columns, the form of Oracle's own example, and never reports work it did not do.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE TABLE emp_ (id int PRIMARY KEY, phone text, ext text, cc text, digits text GENERATED ALWAYS AS (replace(phone, '-', '')) STORED);
+CREATE TABLE
+INSERT INTO emp_ (id, phone) SELECT g, '+33-' || g FROM generate_series(1, 10) g;
+INSERT 0 10
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+CREATE FUNCTION fwd() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.cc := split_part(NEW.phone, '-', 1); RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE FUNCTION filled() RETURNS int LANGUAGE sql AS $$ SELECT count(cc)::int FROM hr.emp_ $$;
+CREATE FUNCTION
+-- the listed column is not the first one of the table
+CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER fx BEFORE INSERT OR UPDATE OF phone ON emp_ FOR EACH ROW EXECUTE FUNCTION fwd()$$);
+CALL
+CALL ebr.apply_crossedition_trigger('emp_', 'fx');
+NOTICE:  crossedition trigger fx applied to 10 rows of emp_
+CALL
+SELECT ebr_test.eq(filled(), 10, 'UPDATE OF one column');
+            eq            
+--------------------------
+ ok: UPDATE OF one column
+(1 row)
+
+UPDATE emp_ SET cc = NULL;
+UPDATE 10
+CALL ebr.apply_crossedition_trigger('emp_', 'fx', batch_size => 3);
+NOTICE:  crossedition trigger fx applied to 10 rows of emp_
+CALL
+SELECT ebr_test.eq(filled(), 10, 'UPDATE OF one column, in batches');
+                  eq                  
+--------------------------------------
+ ok: UPDATE OF one column, in batches
+(1 row)
+
+UPDATE emp_ SET cc = NULL;
+UPDATE 10
+CALL ebr.create_crossedition_trigger('forward', $$CREATE OR REPLACE TRIGGER fx BEFORE INSERT OR UPDATE OF ext, phone ON emp_ FOR EACH ROW EXECUTE FUNCTION fwd()$$);
+CALL
+CALL ebr.apply_crossedition_trigger('emp_', 'fx');
+NOTICE:  crossedition trigger fx applied to 10 rows of emp_
+CALL
+SELECT ebr_test.eq(filled(), 10, 'UPDATE OF several columns');
+              eq               
+-------------------------------
+ ok: UPDATE OF several columns
+(1 row)
+
+UPDATE emp_ SET cc = NULL;
+UPDATE 10
+CALL ebr.create_crossedition_trigger('forward', $$CREATE OR REPLACE TRIGGER fx BEFORE INSERT OR UPDATE OF digits ON emp_ FOR EACH ROW EXECUTE FUNCTION fwd()$$);
+CALL
+CALL ebr.apply_crossedition_trigger('emp_', 'fx');
+NOTICE:  crossedition trigger fx applied to 10 rows of emp_
+CALL
+SELECT ebr_test.eq(filled(), 10, 'UPDATE OF a generated column');
+                eq                
+----------------------------------
+ ok: UPDATE OF a generated column
+(1 row)
+
+UPDATE emp_ SET cc = NULL;
+UPDATE 10
+CALL ebr.create_crossedition_trigger('forward', $$CREATE OR REPLACE TRIGGER fx BEFORE INSERT OR UPDATE ON emp_ FOR EACH ROW EXECUTE FUNCTION fwd()$$);
+CALL
+CALL ebr.apply_crossedition_trigger('emp_', 'fx');
+NOTICE:  crossedition trigger fx applied to 10 rows of emp_
+CALL
+SELECT ebr_test.eq(filled(), 10, 'UPDATE without a column list');
+                eq                
+----------------------------------
+ ok: UPDATE without a column list
+(1 row)
+
+CALL ebr.create_crossedition_trigger('forward', $$CREATE OR REPLACE TRIGGER fx BEFORE INSERT ON emp_ FOR EACH ROW EXECUTE FUNCTION fwd()$$);
+CALL
+SELECT ebr_test.err($$CALL ebr.apply_crossedition_trigger('emp_', 'fx')$$, '55000', 'a trigger that does not fire on UPDATE', 'does not fire on UPDATE');
+                                                                    err                                                                    
+-------------------------------------------------------------------------------------------------------------------------------------------
+ ok: a trigger that does not fire on UPDATE [55000] crossedition trigger fx does not fire on UPDATE and cannot be applied to existing rows
+(1 row)
+
+RESET search_path;
+RESET

@@ -232,7 +232,7 @@ From then on the object is not editioned:
 - Defined only on tables (R-23).
 - Not inherited: they exist only in their own edition, and a drop leaves a NON-EXISTENT row (R-24).
 - Their bodies resolve names in their own edition (R-27). pg_ebr pins the trigger function with `SET search_path` to its edition's chain (D-018); rule R-28 comes from the fmgr hook (section 7a). `CREATE OR REPLACE FUNCTION` resets a function's `SET` clauses, so the pinning is re-applied after every replace.
-- `ebr.apply_crossedition_trigger` runs `UPDATE t SET c = c` with only the named trigger firing. With `batch_size`, it walks the primary key and commits after each batch.
+- `ebr.apply_crossedition_trigger` runs `UPDATE t SET c = c` with only the named trigger firing. `c` is the list of the trigger's `UPDATE OF` columns, or the first updatable column; a trigger that does not fire on `UPDATE` is refused. With `batch_size`, it walks the primary key and commits after each batch.
 
 **Editioning views** (R-20 to R-22)
 - `ebr.create_editioning_view` runs the native statement, then checks that the view is a plain projection: columns of exactly one table of the same schema, with renames allowed, and no expression, filter, join, grouping, set operation, `DISTINCT` or check option. It must be auto-updatable column by column.

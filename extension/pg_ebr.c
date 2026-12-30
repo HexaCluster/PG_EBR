@@ -752,7 +752,9 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 	Version    *v;
 	Oid			relid;
 	char	   *rel;
-	char	   *col;
+	StringInfoData set;
+	Oid			trigger_oid;
+	char	   *trigger_name;
 	char	   *pk = NULL;
 	char	   *pktype = NULL;
 	char	   *edition_name = NULL;
@@ -776,6 +778,10 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 	if (v == NULL || v->kind != 'f' || v->nonexistent)
 		ereport(ERROR, (errcode(ERRCODE_UNDEFINED_OBJECT), errmsg("trigger version %d is not a forward crossedition trigger", version)));
 	relid = v->table;
+	/* copied: the cache can be reloaded by the queries below */
+	trigger_oid = v->trigger_oid;
+	trigger_name = MemoryContextStrdup(caller, v->name);
+	initStringInfo(&set);
 	if (v->edition >= 0)
 		edition_name = MemoryContextStrdup(caller, ed_names[v->edition]);
 	if (v->edition < 0 ||
@@ -797,12 +803,43 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 		Datum		values[1] = {ObjectIdGetDatum(relid)};
 		int			path_level = ebr_safe_path_begin();
 
-		SPI_execute_with_args("SELECT attname::text FROM pg_catalog.pg_attribute WHERE attrelid = $1 AND attnum > 0 "
-							  "AND NOT attisdropped AND attgenerated = '' AND attidentity <> 'a' ORDER BY attnum LIMIT 1",
-							  1, types, values, NULL, true, 1);
+		Oid			ttypes[2] = {OIDOID, OIDOID};
+		Datum		tvalues[2] = {ObjectIdGetDatum(relid), ObjectIdGetDatum(trigger_oid)};
+
+		/* the trigger must fire on UPDATE, or nothing would be applied */
+		SPI_execute_with_args("SELECT 1 FROM pg_catalog.pg_trigger WHERE tgrelid = $1 AND oid = $2 AND (tgtype & 16) <> 0",
+							  2, ttypes, tvalues, NULL, true, 1);
 		if (SPI_processed != 1)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("crossedition trigger %s does not fire on UPDATE and cannot be applied to existing rows", trigger_name),
+					 errhint("Create it with INSERT OR UPDATE.")));
+
+		/*
+		 * The columns to assign to themselves. PostgreSQL fires UPDATE OF triggers for the
+		 * columns named in SET only: take the trigger's columns, all the updatable ones when one
+		 * of them cannot be assigned (a generated column is updated through its base columns),
+		 * and the first updatable column for a trigger without a column list.
+		 */
+		SPI_execute_with_args("WITH cols AS ("
+							  "  SELECT a.attname, a.attnum, a.attgenerated = '' AND a.attidentity <> 'a' AS updatable,"
+							  "         a.attnum = ANY (tg.tgattr::pg_catalog.int2[]) AS listed, tg.tgattr::text <> '' AS has_list"
+							  "  FROM pg_catalog.pg_trigger tg JOIN pg_catalog.pg_attribute a ON a.attrelid = tg.tgrelid"
+							  "  WHERE tg.tgrelid = $1 AND tg.oid = $2 AND a.attnum > 0 AND NOT a.attisdropped)"
+							  " SELECT attname::text FROM cols"
+							  " WHERE updatable AND CASE"
+							  "   WHEN NOT has_list THEN attnum = (SELECT min(attnum) FROM cols WHERE updatable)"
+							  "   WHEN EXISTS (SELECT 1 FROM cols WHERE listed AND NOT updatable) THEN true"
+							  "   ELSE listed END"
+							  " ORDER BY attnum", 2, ttypes, tvalues, NULL, true, 0);
+		if (SPI_processed == 0)
 			elog(ERROR, "pg_ebr: no updatable column");
-		col = MemoryContextStrdup(caller, SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1));
+		for (uint64 i = 0; i < SPI_processed; i++)
+		{
+			const char *c = quote_identifier(SPI_getvalue(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1));
+
+			appendStringInfo(&set, "%s%s = t.%s", i > 0 ? ", " : "", c, c);
+		}
 		if (batch > 0)
 		{
 			SPI_execute_with_args("SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_index i "
@@ -819,14 +856,14 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 	}
 	if (batch > 0)
 		sql = psprintf("WITH b AS (SELECT %s AS k FROM %s WHERE %s ORDER BY 1 LIMIT %d), "
-					   "u AS (UPDATE %s t SET %s = t.%s FROM b WHERE t.%s = b.k RETURNING t.%s AS k) "
+					   "u AS (UPDATE %s t SET %s FROM b WHERE t.%s = b.k RETURNING t.%s AS k) "
 					   "SELECT pg_catalog.max(k)::text, pg_catalog.count(*)::text FROM u",
 					   quote_identifier(pk), rel,
 					   after ? psprintf("%s > %s::%s", quote_identifier(pk), quote_literal_cstr(after), pktype) : "true",
-					   batch, rel, quote_identifier(col), quote_identifier(col), quote_identifier(pk), quote_identifier(pk));
+					   batch, rel, set.data, quote_identifier(pk), quote_identifier(pk));
 	else
-		sql = psprintf("WITH u AS (UPDATE %s SET %s = %s RETURNING 1) SELECT NULL::text, pg_catalog.count(*)::text FROM u",
-					   rel, quote_identifier(col), quote_identifier(col));
+		sql = psprintf("WITH u AS (UPDATE %s t SET %s RETURNING 1) SELECT NULL::text, pg_catalog.count(*)::text FROM u",
+					   rel, set.data);
 
 	apply_version = version;
 	PG_TRY();
