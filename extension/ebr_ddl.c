@@ -30,6 +30,7 @@
 #include "utils/syscache.h"
 #include "utils/tuplestore.h"
 #include "utils/rel.h"
+#include "utils/regproc.h"
 
 #include "ebr_common.h"
 
@@ -720,7 +721,7 @@ ebr_lint(PG_FUNCTION_ARGS)
 						  "  SELECT DISTINCT owner, object_name FROM ebr.objects_ae"
 						  "  WHERE edition_name IS NOT NULL AND object_type NOT IN ('TRIGGER', 'NON-EXISTENT')),"
 						  " code AS ("
-						  "  SELECT p.oid, p.oid::regprocedure::text AS object, p.prosrc, p.proconfig"
+						  "  SELECT p.oid, p.oid::text AS object, p.prosrc, p.proconfig"
 						  "  FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace JOIN pg_catalog.pg_language l ON l.oid = p.prolang"
 						  "  WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'ebr') AND l.lanname IN ('plpgsql', 'sql')"
 						  "    AND p.prosqlbody IS NULL)"
@@ -738,7 +739,7 @@ ebr_lint(PG_FUNCTION_ARGS)
 		Datum		values[2];
 		bool		nulls[2] = {r[0] == NULL, r[1] == NULL};
 
-		values[0] = r[0] ? CStringGetTextDatum(r[0]) : (Datum) 0;
+		values[0] = r[0] ? CStringGetTextDatum(format_procedure(stroid(r[0]))) : (Datum) 0;
 		values[1] = r[1] ? CStringGetTextDatum(r[1]) : (Datum) 0;
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 	}
@@ -783,15 +784,15 @@ ebr_prepare_uninstall(PG_FUNCTION_ARGS)
 			ebr_pop_path(prev_path);
 		}
 	}
-	foreach(lc, ebr_qrows("SELECT trigger_oid::text, physical_name::text, table_oid::text, kind, trigger_name::text"
+	foreach(lc, ebr_qrows("SELECT trigger_oid::text, physical_name::text, table_oid::oid::text, kind, trigger_name::text"
 						  " FROM ebr.trigger_version WHERE NOT nonexistent", 0))
 	{
 		char	  **v = (char **) lfirst(lc);
 
 		if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger WHERE oid = $1::oid)", 1, v[0]))
-			ebr_exec(psprintf("DROP TRIGGER %s ON %s", qi(v[1]), v[2]), 0);
+			ebr_exec(psprintf("DROP TRIGGER %s ON %s", qi(v[1]), regclass_text(stroid(v[2]))), 0);
 		if (!streq(v[3], "regular"))
-			ereport(NOTICE, (errmsg_internal("pg_ebr: %s crossedition trigger %s on %s removed", v[3], v[4], v[2])));
+			ereport(NOTICE, (errmsg_internal("pg_ebr: %s crossedition trigger %s on %s removed", v[3], v[4], regclass_text(stroid(v[2])))));
 	}
 	foreach(lc, ebr_qlist("SELECT view_oid::oid::text FROM ebr.editioning_view WHERE read_only", 0))
 	{
@@ -965,12 +966,9 @@ ebr_trigger_for_alter(PG_FUNCTION_ARGS)
  * sees, for a reference that resolved to the root version in a base schema (Oracle R-10). The
  * same oid when nothing else applies; NULL when the object does not exist in the current edition.
  */
-PG_FUNCTION_INFO_V1(ebr_visible_version_oid);
-Datum
-ebr_visible_version_oid(PG_FUNCTION_ARGS)
+bool
+ebr_lookup_visible_version(Oid classid, Oid objid, Oid *visible)
 {
-	Oid			classid = OID_ARG(0);
-	Oid			objid = OID_ARG(1);
 	char	   *nsp;
 	char	   *schema;
 	char	   *edition;
@@ -980,17 +978,36 @@ ebr_visible_version_oid(PG_FUNCTION_ARGS)
 	Oid			vis;
 	char	   *vis_ed;
 
-	if (PG_ARGISNULL(1))
-		PG_RETURN_NULL();
+	*visible = objid;
 	if (!ebr_is_editioned(classid, objid))
-		PG_RETURN_OID(objid);
+		return true;
 	nsp = ebr_obj_namespace(classid, objid);
 	if (!ebr_layer_info(nsp, &schema, &edition) || !streq(nsp, schema))
-		PG_RETURN_OID(objid);		/* an explicit layer name is left alone */
+		return true;			/* an explicit layer name is left alone */
 	ebr_identity(classid, objid, &cls, &name, &args);
 	if (!ebr_visible_version(schema, cls, name, args, ebr_chain(ebr_current_edition()), &vis, &vis_ed))
+		return false;
+	*visible = vis;
+	return true;
+}
+
+PG_FUNCTION_INFO_V1(ebr_visible_version_oid);
+Datum
+ebr_visible_version_oid(PG_FUNCTION_ARGS)
+{
+	Oid			vis;
+
+	if (PG_ARGISNULL(1) || !ebr_lookup_visible_version(OID_ARG(0), OID_ARG(1), &vis))
 		PG_RETURN_NULL();
 	PG_RETURN_OID(vis);
+}
+
+/* Does the current edition see trigger name on table (logical name, not dropped there)? */
+bool
+ebr_trigger_visible_here(Oid table, const char *trigger)
+{
+	return ebr_qbool("SELECT NOT v.nonexistent FROM (" VISIBLE_TRIGGER_SQL ") v",
+					 3, psprintf("%u", table), trigger, ebr_current_edition());
 }
 
 /* Base schemas of editions-enabled schemas (where root versions live), for the hook's pre-check. */

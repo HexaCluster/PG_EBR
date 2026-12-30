@@ -6,6 +6,7 @@
 
 #include <stdarg.h>
 
+#include "catalog/namespace.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_type.h"
 #include "access/xact.h"
@@ -15,9 +16,11 @@
 #include "fmgr.h"
 #include "lib/stringinfo.h"
 #include "utils/builtins.h"
+#include "utils/fmgrprotos.h"
 #include "utils/formatting.h"
 #include "utils/guc.h"
 #include "utils/hsearch.h"
+#include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
 
@@ -153,6 +156,35 @@ copy_row(HeapTuple tup, TupleDesc desc, MemoryContext caller)
 	return row;
 }
 
+/*
+ * The registry queries run with a fixed search_path, whoever calls and whatever path is set: under
+ * the caller's path, a function such as unnest(name[]) or an operator created in one of its
+ * schemas would be chosen instead of PostgreSQL's, and would run with the rights of the extension
+ * owner (SECURITY DEFINER procedures) or of a superuser working in an edition. What depends on the
+ * caller's path is read in C before the query (ebr_path_schemas, ebr_render_*, ebr_resolve_*).
+ * The setting is undone by ebr_safe_path_end, or by the (sub)transaction abort after an error.
+ */
+#define EBR_SAFE_PATH "pg_catalog, pg_temp"
+
+int
+ebr_safe_path_begin(void)
+{
+	int			level;
+
+	if (namespace_search_path != NULL && strcmp(namespace_search_path, EBR_SAFE_PATH) == 0)
+		return -1;
+	level = NewGUCNestLevel();
+	(void) set_config_option("search_path", EBR_SAFE_PATH, PGC_USERSET, PGC_S_SESSION, GUC_ACTION_SAVE, true, 0, false);
+	return level;
+}
+
+void
+ebr_safe_path_end(int level)
+{
+	if (level >= 0)
+		AtEOXact_GUC(true, level);
+}
+
 static void *
 qrun(QMode mode, const char *sql, bool cache, int nargs, va_list ap)
 {
@@ -162,6 +194,7 @@ qrun(QMode mode, const char *sql, bool cache, int nargs, va_list ap)
 	char	   *nulls = nargs > 0 ? palloc(sizeof(char) * nargs) : NULL;
 	void	   *result = NULL;
 	int			rc;
+	int			path_level = -1;
 
 	if (sql == NULL)
 		ereport(ERROR,
@@ -177,6 +210,9 @@ qrun(QMode mode, const char *sql, bool cache, int nargs, va_list ap)
 	}
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "pg_ebr: SPI_connect failed");
+	/* run-time statements are the user's DDL: they keep the caller's path */
+	if (cache)
+		path_level = ebr_safe_path_begin();
 	if (mode == Q_BOOL_LATEST)
 		rc = SPI_execute_snapshot(cached_plan(sql, nargs), values, nulls, GetLatestSnapshot(), InvalidSnapshot,
 								  true, false, 1);
@@ -235,6 +271,7 @@ qrun(QMode mode, const char *sql, bool cache, int nargs, va_list ap)
 		}
 	}
 	SPI_finish();
+	ebr_safe_path_end(path_level);
 	return result;
 }
 
@@ -750,15 +787,33 @@ ebr_default_edition(void)
 	return v ? v : pstrdup("ora$base");
 }
 
+/* Names of the schemas of the session's search_path, first one first (current_schemas(false)). */
+List *
+ebr_path_schemas(void)
+{
+	List	   *names = NIL;
+	ListCell   *lc;
+
+	foreach(lc, fetch_search_path(false))
+	{
+		char	   *nsp = get_namespace_name(lfirst_oid(lc));
+
+		if (nsp != NULL)
+			names = lappend(names, nsp);
+	}
+	return names;
+}
+
 /* Derived from search_path every time (D-003). */
 char *
 ebr_current_edition(void)
 {
-	char	   *v = ebr_qtext("SELECT l.edition_name FROM unnest(pg_catalog.current_schemas(false)) WITH ORDINALITY p(n, i) "
-							  "JOIN ebr.layer l ON l.layer_schema = p.n "
+	List	   *schemas = ebr_path_schemas();
+	char	   *v = ebr_qtext("SELECT l.edition_name FROM unnest(" EBR_SPLIT("$1") ") WITH ORDINALITY p(n, i) "
+							  "JOIN ebr.layer l ON l.layer_schema = p.n::name "
 							  "JOIN ebr.edition e ON e.edition_name = l.edition_name "
 							  "WHERE e.usable AND ebr._can_use_edition(l.edition_name) "
-							  "ORDER BY p.i LIMIT 1", 0);
+							  "ORDER BY p.i LIMIT 1", 1, ebr_array_arg(schemas));
 
 	return v ? v : ebr_default_edition();
 }
@@ -962,4 +1017,62 @@ ebr_try(void (*fn) (void *), void *arg, char **message)
 	}
 	PG_END_TRY();
 	return ok;
+}
+
+/* -------------------------------------------------------------------------------------------
+ * What depends on the caller's search_path: PostgreSQL's own C functions, called directly. No
+ * name is looked up to find them, so the path only decides how they print or resolve names.
+ * -----------------------------------------------------------------------------------------*/
+
+static char *
+call_text(PGFunction fn, Oid arg)
+{
+	LOCAL_FCINFO(fcinfo, 1);
+	Datum		d;
+
+	InitFunctionCallInfoData(*fcinfo, NULL, 1, DEFAULT_COLLATION_OID, NULL, NULL);
+	fcinfo->args[0].value = ObjectIdGetDatum(arg);
+	fcinfo->args[0].isnull = false;
+	d = fn(fcinfo);
+	return fcinfo->isnull ? NULL : text_to_cstring(DatumGetTextPP(d));
+}
+
+char *
+ebr_render_view(Oid view)
+{
+	return call_text(pg_get_viewdef, view);
+}
+
+char *
+ebr_render_function(Oid function)
+{
+	return call_text(pg_get_functiondef, function);
+}
+
+char *
+ebr_render_trigger(Oid trigger)
+{
+	return call_text(pg_get_triggerdef, trigger);
+}
+
+char *
+ebr_render_constraint(Oid constraint)
+{
+	return call_text(pg_get_constraintdef, constraint);
+}
+
+/* to_regclass, to_regprocedure, to_regtype: InvalidOid when the name does not exist. */
+Oid
+ebr_resolve_name(PGFunction fn, const char *name)
+{
+	LOCAL_FCINFO(fcinfo, 1);
+	Datum		d;
+
+	if (name == NULL)
+		return InvalidOid;
+	InitFunctionCallInfoData(*fcinfo, NULL, 1, DEFAULT_COLLATION_OID, NULL, NULL);
+	fcinfo->args[0].value = CStringGetTextDatum(name);
+	fcinfo->args[0].isnull = false;
+	d = fn(fcinfo);
+	return fcinfo->isnull ? InvalidOid : DatumGetObjectId(d);
 }

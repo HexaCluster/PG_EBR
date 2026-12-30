@@ -22,6 +22,7 @@
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgrprotos.h"
 #include "utils/fmgroids.h"
 #include "utils/formatting.h"
 #include "utils/guc.h"
@@ -156,15 +157,17 @@ dispatch_call_len(const char *s)
 static char *
 versioned_triggerdef(Oid trigger, const char *physical, const char *version)
 {
-	char	  **r = ebr_qrow("SELECT pg_get_triggerdef(tg.oid), tg.tgname FROM pg_catalog.pg_trigger tg WHERE tg.oid = $1::oid", 1, oidstr(trigger));
+	char	  **r = ebr_qrow("SELECT NULL, tg.tgname FROM pg_catalog.pg_trigger tg WHERE tg.oid = $1::oid", 1, oidstr(trigger));
 	char	   *def, *name, *prefix, *rest, *tail;
 	const char *head;
 	int			each, exec, when;
 	StringInfoData out;
 
-	if (r == NULL || r[0] == NULL || r[1] == NULL || physical == NULL)
+	if (r == NULL || r[1] == NULL || physical == NULL)
 		return NULL;
-	def = r[0];
+	def = ebr_render_trigger(trigger);
+	if (def == NULL)
+		return NULL;
 	name = r[1];
 	head = strncmp(def, "CREATE CONSTRAINT TRIGGER ", 26) == 0 ? "CREATE CONSTRAINT TRIGGER " : "CREATE TRIGGER ";
 	prefix = psprintf("%s%s ", head, quote_identifier(name));
@@ -547,7 +550,7 @@ PG_FUNCTION_INFO_V1(ebr_session_chain_sql);
 Datum
 ebr_session_chain_sql(PG_FUNCTION_ARGS)
 {
-	char	   *v = ebr_qtext("SELECT ebr._chain(ebr.current_edition())::text", 0);
+	char	   *v = ebr_qtext("SELECT ebr._chain($1)::text", 1, ebr_current_edition());
 
 	if (v == NULL)
 		PG_RETURN_NULL();
@@ -906,11 +909,12 @@ validate_editioning_view(Oid view)
 				   "    WHERE classid = 'pg_rewrite'::regclass AND objid = $2::oid AND refobjid = $3::oid AND refobjsubid > 0)",
 				   3, v, rule, table))
 		ebr_raise("42P17", "ORA-42303", NULL, "editioning view %s: duplicate column reference", name);
-	other = ebr_qtext("SELECT view_oid::text FROM ebr.editioning_view"
+	other = ebr_qtext("SELECT view_oid::oid::text FROM ebr.editioning_view"
 					  " WHERE table_oid = $1::oid::regclass AND edition_name = $2 AND view_oid <> $3::oid::regclass",
 					  3, table, edition, v);
 	if (other != NULL)
-		ebr_raise("42P17", "ORA-42300", NULL, "an editioning view (%s) is already defined on this table in edition %s", other, edition);
+		ebr_raise("42P17", "ORA-42300", NULL, "an editioning view (%s) is already defined on this table in edition %s",
+				  regclass_text((Oid) strtoul(other, NULL, 10)), edition);
 	return (Oid) strtoul(table, NULL, 10);
 }
 
@@ -1064,7 +1068,7 @@ ebr_set_editioning_view_read_only(PG_FUNCTION_ARGS)
 {
 	char	   *view = TEXT_ARG_OR_NULL(0);
 	bool		read_only = !PG_ARGISNULL(1) && PG_GETARG_BOOL(1);
-	char	   *oid = ebr_qtext("SELECT to_regclass($1)::oid::text", 1, view);
+	char	   *oid = oidstr(ebr_resolve_name(to_regclass, view));
 	char	   *edition = oid ? ebr_qtext("SELECT edition_name FROM ebr.editioning_view WHERE view_oid = $1::oid::regclass", 1, oid) : NULL;
 	char	   *cur;
 

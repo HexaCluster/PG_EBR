@@ -223,6 +223,7 @@ load_cache(void)
 	int			ret;
 	int			n_groups = 0;
 	uint64		generation;
+	int			path_level;
 
 	if (!callback_registered)
 	{
@@ -244,6 +245,7 @@ load_cache(void)
 	loaded = false;
 	gen_relid = get_relname_relid("registry_gen", get_namespace_oid("ebr", false));
 
+	path_level = ebr_safe_path_begin();
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "pg_ebr: SPI_connect failed");
 
@@ -399,6 +401,7 @@ load_cache(void)
 	qsort(by_id, n_versions, sizeof(Version *), version_ptr_cmp);
 
 	SPI_finish();
+	ebr_safe_path_end(path_level);
 	loaded = (generation == cache_generation);
 }
 
@@ -449,18 +452,7 @@ refresh_session(void)
 		cache_spi_depth++;
 		PG_TRY();
 		{
-			if (SPI_connect() != SPI_OK_CONNECT)
-				elog(ERROR, "pg_ebr: SPI_connect failed");
-			if (SPI_execute("SELECT ebr.current_edition()", true, 1) != SPI_OK_SELECT)
-				elog(ERROR, "pg_ebr: cannot evaluate ebr.current_edition()");
-			if (SPI_processed == 1)
-			{
-				char	   *name = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
-
-				if (name != NULL)
-					new_ed = ed_index(name);
-			}
-			SPI_finish();
+			new_ed = ed_index(ebr_current_edition());
 		}
 		PG_FINALLY();
 		{
@@ -771,6 +763,7 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 	{
 		Oid			types[1] = {OIDOID};
 		Datum		values[1] = {ObjectIdGetDatum(relid)};
+		int			path_level = ebr_safe_path_begin();
 
 		SPI_execute_with_args("SELECT attname::text FROM pg_catalog.pg_attribute WHERE attrelid = $1 AND attnum > 0 "
 							  "AND NOT attisdropped AND attgenerated = '' AND attidentity <> 'a' ORDER BY attnum LIMIT 1",
@@ -790,16 +783,17 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 			pk = MemoryContextStrdup(caller, SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1));
 			pktype = MemoryContextStrdup(caller, SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 2));
 		}
+		ebr_safe_path_end(path_level);
 	}
 	if (batch > 0)
 		sql = psprintf("WITH b AS (SELECT %s AS k FROM %s WHERE %s ORDER BY 1 LIMIT %d), "
 					   "u AS (UPDATE %s t SET %s = t.%s FROM b WHERE t.%s = b.k RETURNING t.%s AS k) "
-					   "SELECT max(k)::text, count(*)::text FROM u",
+					   "SELECT pg_catalog.max(k)::text, pg_catalog.count(*)::text FROM u",
 					   quote_identifier(pk), rel,
 					   after ? psprintf("%s > %s::%s", quote_identifier(pk), quote_literal_cstr(after), pktype) : "true",
 					   batch, rel, quote_identifier(col), quote_identifier(col), quote_identifier(pk), quote_identifier(pk));
 	else
-		sql = psprintf("WITH u AS (UPDATE %s SET %s = %s RETURNING 1) SELECT NULL::text, count(*)::text FROM u",
+		sql = psprintf("WITH u AS (UPDATE %s SET %s = %s RETURNING 1) SELECT NULL::text, pg_catalog.count(*)::text FROM u",
 					   rel, quote_identifier(col), quote_identifier(col));
 
 	apply_version = version;
@@ -1201,29 +1195,6 @@ hooks_active(void)
 	return true;
 }
 
-/* Run one SQL statement with up to two arguments; returns the first column of the first row as
- * a string allocated in the caller's memory context, or NULL. */
-static char *
-spi_value(const char *sql, int nargs, Oid *types, Datum *values)
-{
-	MemoryContext caller = CurrentMemoryContext;
-	char	   *result = NULL;
-
-	if (SPI_connect() != SPI_OK_CONNECT)
-		elog(ERROR, "pg_ebr: SPI_connect failed");
-	if (SPI_execute_with_args(sql, nargs, types, values, NULL, false, 1) < 0)
-		elog(ERROR, "pg_ebr: SPI failed: %s", sql);
-	if (SPI_processed > 0 && SPI_tuptable != NULL)
-	{
-		char	   *v = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
-
-		if (v != NULL)
-			result = MemoryContextStrdup(caller, v);
-	}
-	SPI_finish();
-	return result;
-}
-
 static void
 actualize_if_inherited(Oid classid, Oid objid)
 {
@@ -1243,26 +1214,28 @@ guard_qualified_change(Oid classid, Oid objid)
 static bool
 registered_trigger(Oid relid, const char *name)
 {
-	Oid			types[2] = {OIDOID, NAMEOID};
-	Datum		values[2] = {ObjectIdGetDatum(relid), CStringGetDatum(name)};
-	char	   *r = spi_value("SELECT ebr._is_registered_trigger($1::regclass, $2)", 2, types, values);
+	return ebr_qbool("SELECT ebr._is_registered_trigger($1::oid::regclass, $2::name)", 2, psprintf("%u", relid), name);
+}
 
-	return r != NULL && strcmp(r, "t") == 0;
+/* The base table of an editioning view, or InvalidOid. */
+static Oid
+ev_base_table(Oid relid)
+{
+	char	   *base = ebr_qtext("SELECT ebr._ev_base_table($1::oid)", 1, psprintf("%u", relid));
+
+	return base != NULL ? (Oid) strtoul(base, NULL, 10) : InvalidOid;
 }
 
 /* For DROP TRIGGER name ON <editioning view>: the base table carries the trigger versions. */
 static Oid
 ev_base_or_self(Oid relid)
 {
-	Oid			types[1] = {OIDOID};
-	Datum		values[1];
-	char	   *base;
+	Oid			base;
 
 	if (!OidIsValid(relid) || get_rel_relkind(relid) != RELKIND_VIEW)
 		return relid;
-	values[0] = ObjectIdGetDatum(relid);
-	base = spi_value("SELECT ebr._ev_base_table($1)", 1, types, values);
-	return base != NULL ? (Oid) strtoul(base, NULL, 10) : relid;
+	base = ev_base_table(relid);
+	return OidIsValid(base) ? base : relid;
 }
 
 /* DROP TRIGGER name ON table [, ...] with logical names. Returns true when handled here. */
@@ -1291,29 +1264,21 @@ handle_drop_trigger(DropStmt *stmt)
 		char	   *trig = strVal(llast(names));
 		RangeVar   *rv = makeRangeVarFromNameList(list_copy_head(names, list_length(names) - 1));
 		Oid			relid = ev_base_or_self(RangeVarGetRelid(rv, NoLock, stmt->missing_ok));
-		Oid			types[2] = {OIDOID, NAMEOID};
-		Datum		values[2];
-		char	   *visible;
+		Name		trigger_name;
 
 		if (!OidIsValid(relid))
 		{
 			ereport(NOTICE, (errmsg("relation \"%s\" does not exist, skipping", rv->relname)));
 			continue;
 		}
-		values[0] = ObjectIdGetDatum(relid);
-		values[1] = CStringGetDatum(trig);
 		if (OidIsValid(get_trigger_oid(relid, trig, true)))
 		{
 			/* a physical trigger name: drop it as PostgreSQL would (the event triggers apply) */
-			(void) spi_value(psprintf("DROP TRIGGER %s ON %s", quote_identifier(trig),
-									  quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))),
-							 0, NULL, NULL);
+			ebr_exec(psprintf("DROP TRIGGER %s ON %s", quote_identifier(trig),
+									  quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid))), 0);
 			continue;
 		}
-		visible = spi_value("SELECT (ebr._visible_trigger($1::regclass, $2)).version_id "
-							"WHERE NOT coalesce((ebr._visible_trigger($1::regclass, $2)).nonexistent, true)",
-							2, types, values);
-		if (visible == NULL)
+		if (!ebr_trigger_visible_here(relid, trig))
 		{
 			if (stmt->missing_ok)
 				ereport(NOTICE, (errmsg("trigger \"%s\" for relation \"%s\" does not exist, skipping", trig, get_rel_name(relid))));
@@ -1322,7 +1287,9 @@ handle_drop_trigger(DropStmt *stmt)
 								errmsg("trigger \"%s\" for table \"%s\" does not exist in this edition", trig, get_rel_name(relid))));
 			continue;
 		}
-		(void) spi_value("CALL ebr.drop_trigger($2, $1::regclass)", 2, types, values);
+		trigger_name = (Name) palloc0(NAMEDATALEN);
+		namestrcpy(trigger_name, trig);
+		(void) DirectFunctionCall2(ebr_drop_trigger, NameGetDatum(trigger_name), ObjectIdGetDatum(relid));
 	}
 	return true;
 }
@@ -1348,15 +1315,13 @@ route_alter_table(AlterTableStmt *stmt)
 		if (cmd->subtype == AT_EnableTrigAll || cmd->subtype == AT_DisableTrigAll ||
 			cmd->subtype == AT_EnableTrigUser || cmd->subtype == AT_DisableTrigUser)
 		{
-			Oid			types[1] = {OIDOID};
-			Datum		values[1] = {ObjectIdGetDatum(relid)};
-			char	   *registered = spi_value("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version"
+			bool		registered = ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version"
 											   " WHERE table_oid = $1::oid AND trigger_oid IS NOT NULL)",
-										  1, types, values);
+											   1, psprintf("%u", relid));
 
 			/* ALL and USER would cross physical edition boundaries without a
 			 * logical trigger name to route.  Refuse them on registered tables. */
-			if (registered != NULL && strcmp(registered, "t") == 0 && !superuser())
+			if (registered && !superuser())
 				ebr_raise("55000", NULL, "Enable or disable each logical trigger by name instead.",
 						  "cannot use TRIGGER ALL or USER on a table with editioned trigger versions");
 			continue;
@@ -1372,10 +1337,8 @@ route_alter_table(AlterTableStmt *stmt)
 				/* A physical name is not a logical-name request.  It may be
 				 * altered natively only when it belongs to the session edition;
 				 * otherwise force the per-edition logical API. */
-				Oid			types[1] = {OIDOID};
-				Datum		values[1] = {ObjectIdGetDatum(trigger_oid)};
-				char	   *owner = spi_value("SELECT edition_name FROM ebr.trigger_version WHERE trigger_oid = $1::oid LIMIT 1",
-											 1, types, values);
+				char	   *owner = ebr_qtext("SELECT edition_name FROM ebr.trigger_version WHERE trigger_oid = $1::oid LIMIT 1",
+											 1, psprintf("%u", trigger_oid));
 
 				if (owner != NULL)
 				{
@@ -1412,9 +1375,6 @@ static bool
 handle_create_ev_trigger(CreateTrigStmt *stmt)
 {
 	Oid			relid = RangeVarGetRelid(stmt->relation, NoLock, true);
-	Oid			types[1] = {OIDOID};
-	Datum		values[1];
-	char	   *is_ev;
 	Oid			fn;
 	ArrayBuildState *cols = NULL;
 	ArrayBuildState *args = NULL;
@@ -1425,9 +1385,7 @@ handle_create_ev_trigger(CreateTrigStmt *stmt)
 	if (!OidIsValid(relid) || get_rel_relkind(relid) != RELKIND_VIEW || !stmt->row ||
 		(stmt->timing & TRIGGER_TYPE_INSTEAD) != 0)
 		return false;
-	values[0] = ObjectIdGetDatum(relid);
-	is_ev = spi_value("SELECT ebr._ev_base_table($1) IS NOT NULL", 1, types, values);
-	if (is_ev == NULL || strcmp(is_ev, "t") != 0)
+	if (!OidIsValid(ev_base_table(relid)))
 		return false;
 	if (stmt->whenClause != NULL || stmt->isconstraint || stmt->transitionRels != NIL)
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -1710,7 +1668,7 @@ resolve_prepare(void)
 	resolve_cache = hash_create("pg_ebr resolve", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	resolve_path = MemoryContextStrdup(TopMemoryContext, path);
 	resolve_user = GetUserId();
-	arr = spi_value("SELECT array_to_string(ebr._base_schema_oids(), ',')", 0, NULL, NULL);
+	arr = ebr_qtext("SELECT array_to_string(ebr._base_schema_oids(), ',')", 0);
 	if (base_schemas == NULL)
 	{
 		base_schemas_cap = 64;
@@ -1744,9 +1702,6 @@ visible_version(Oid classid, Oid objid)
 {
 	Oid			key[2] = {classid, objid};
 	ResolveEntry *e;
-	Oid			types[2] = {OIDOID, OIDOID};
-	Datum		values[2] = {ObjectIdGetDatum(classid), ObjectIdGetDatum(objid)};
-	char	   *r;
 	Oid			visible;
 
 	if (!resolve_stale)
@@ -1755,8 +1710,8 @@ visible_version(Oid classid, Oid objid)
 		if (e != NULL)
 			return e->visible;
 	}
-	r = spi_value("SELECT ebr._visible_version_oid($1, $2)", 2, types, values);
-	visible = r == NULL ? InvalidOid : (Oid) strtoul(r, NULL, 10);
+	if (!ebr_lookup_visible_version(classid, objid, &visible))
+		visible = InvalidOid;
 	e = hash_search(resolve_cache, key, HASH_ENTER, NULL);
 	e->visible = visible;
 	return visible;

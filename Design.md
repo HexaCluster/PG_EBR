@@ -361,6 +361,7 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | D-031 | CI runs the full suite and dump / restore for every pull request; pull requests must target `main` |
 | D-032 | FOLLOWS / PRECEDES encoded as sort keys in physical trigger names |
 | D-033 | NONEDITIONABLE objects registered by name, kept in the base schema, treated as non-editioned |
+| D-034 | The library's own queries run with `search_path = pg_catalog, pg_temp`; what depends on the caller's path is read in C before the query. DDL and the statements of a backfill keep the caller's path |
 
 ## 12. Limitations
 

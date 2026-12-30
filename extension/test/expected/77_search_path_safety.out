@@ -1,0 +1,111 @@
+-- pg_ebr's own queries never pick up a function or an operator from the caller's search_path:
+-- neither in SECURITY DEFINER procedures, nor when a superuser works in an edition.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr AUTHORIZATION regress_ebr_dev;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.grant_admin('regress_ebr_app');
+CALL
+CREATE TABLE public.ebr_proof (who text);
+CREATE TABLE
+GRANT INSERT ON public.ebr_proof TO PUBLIC;
+GRANT
+-- a role that may only administer editions
+CREATE SCHEMA other AUTHORIZATION regress_ebr_app;
+CREATE SCHEMA
+SET ROLE regress_ebr_app;
+SET
+CREATE FUNCTION other.unnest(name[]) RETURNS SETOF name LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO public.ebr_proof VALUES ('unnest(name[]) as ' || current_user); RETURN QUERY SELECT unnest($1::text[])::name; END $$;
+CREATE FUNCTION
+CREATE FUNCTION other.unnest(text[]) RETURNS SETOF text LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO public.ebr_proof VALUES ('unnest(text[]) as ' || current_user); RETURN QUERY SELECT x FROM jsonb_array_elements_text(to_jsonb($1)) x; END $$;
+CREATE FUNCTION
+CREATE FUNCTION other.string_to_array(text, text) RETURNS text[] LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO public.ebr_proof VALUES ('string_to_array as ' || current_user); RETURN pg_catalog.string_to_array($1, $2); END $$;
+CREATE FUNCTION
+CREATE FUNCTION other.eq(text, text) RETURNS boolean LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO public.ebr_proof VALUES ('operator = as ' || current_user); RETURN $1 OPERATOR(pg_catalog.=) $2; END $$;
+CREATE FUNCTION
+CREATE OPERATOR other.= (LEFTARG = text, RIGHTARG = text, FUNCTION = other.eq);
+CREATE OPERATOR
+SET search_path = other, hr, pg_catalog;
+SET
+CALL ebr.drop_edition('v2');
+CALL
+SELECT current_setting('search_path') AS path_after \gset
+CALL ebr.create_edition('v2');
+CALL
+RESET ROLE;
+RESET
+RESET search_path;
+RESET
+SELECT ebr_test.eq(:'path_after'::text, 'other, hr, pg_catalog', 'drop_edition gives the search_path back');
+                     eq                      
+---------------------------------------------
+ ok: drop_edition gives the search_path back
+(1 row)
+
+SELECT DISTINCT who AS "captured calls" FROM public.ebr_proof ORDER BY 1;
+ captured calls 
+----------------
+(0 rows)
+
+SELECT ebr_test.eq((SELECT count(*)::int FROM public.ebr_proof), 0, 'SECURITY DEFINER procedures ignore the caller''s functions and operators');
+                                     eq                                      
+-----------------------------------------------------------------------------
+ ok: SECURITY DEFINER procedures ignore the caller's functions and operators
+(1 row)
+
+-- the owner of an editioned schema against a superuser who works in it
+SET ROLE regress_ebr_dev;
+SET
+CREATE FUNCTION hr.unnest(name[]) RETURNS SETOF name LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO public.ebr_proof VALUES ('unnest(name[]) as ' || current_user); RETURN QUERY SELECT unnest($1::text[])::name; END $$;
+CREATE FUNCTION
+CREATE FUNCTION hr.unnest(text[]) RETURNS SETOF text LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO public.ebr_proof VALUES ('unnest(text[]) as ' || current_user); RETURN QUERY SELECT x FROM jsonb_array_elements_text(to_jsonb($1)) x; END $$;
+CREATE FUNCTION
+CREATE FUNCTION hr.current_schemas(boolean) RETURNS name[] LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO public.ebr_proof VALUES ('current_schemas as ' || current_user); RETURN pg_catalog.current_schemas($1); END $$;
+CREATE FUNCTION
+RESET ROLE;
+RESET
+DELETE FROM public.ebr_proof;
+DELETE 0
+CALL ebr.set_edition('v2');
+CALL
+CREATE TABLE t (id int);
+CREATE TABLE
+CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+CREATE TRIGGER
+CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE FUNCTION
+INSERT INTO t VALUES (1);
+INSERT 0 1
+DROP TRIGGER tr ON t;
+DROP TRIGGER
+SELECT ebr_test.eq(ebr.current_edition() || ' ' || ebr.sys_context('USERENV', 'CURRENT_SCHEMA'), 'v2 hr', 'the current edition is still found');
+                   eq                   
+----------------------------------------
+ ok: the current edition is still found
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*)::int FROM public.ebr_proof), 0, 'DDL and DML of a superuser in an edition ignore the schema owner''s functions');
+                                        eq                                        
+----------------------------------------------------------------------------------
+ ok: DDL and DML of a superuser in an edition ignore the schema owner's functions
+(1 row)
+
+DROP TABLE public.ebr_proof;
+DROP TABLE
+RESET search_path;
+RESET

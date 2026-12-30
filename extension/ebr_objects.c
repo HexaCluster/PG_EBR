@@ -20,12 +20,14 @@
 #include "miscadmin.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
+#include "utils/fmgrprotos.h"
 #include "utils/catcache.h"
 #include "utils/fmgroids.h"
 #include "utils/formatting.h"
 #include "utils/guc.h"
 #include "utils/acl.h"
 #include "utils/lsyscache.h"
+#include "utils/regproc.h"
 #include "utils/syscache.h"
 #include "utils/tuplestore.h"
 
@@ -647,20 +649,26 @@ definition_sql(Oid classid, Oid objid, const char *target, const char *render_ed
 	if (kind != NULL && strcmp(kind, "view") == 0)
 	{
 		char	  **r = ebr_qrow("SELECT c.relname, CASE WHEN c.reloptions IS NULL THEN '' ELSE ' WITH (' || array_to_string(c.reloptions, ', ') || ')' END,"
-								 " rtrim(pg_get_viewdef(c.oid), E'; \\n') FROM pg_catalog.pg_class c WHERE c.oid = $1::oid", 1, oidstr(objid));
+								 " NULL FROM pg_catalog.pg_class c WHERE c.oid = $1::oid", 1, oidstr(objid));
+		char	   *def = ebr_render_view(objid);
+		int			len = def ? strlen(def) : 0;
 
-		sql = psprintf("CREATE %sVIEW %s.%s%s AS %s", orr, qi(target), qi(r[0]), S(r[1]), S(r[2]));
+		while (len > 0 && strchr("; \n", def[len - 1]) != NULL)
+			def[--len] = '\0';
+
+		sql = psprintf("CREATE %sVIEW %s.%s%s AS %s", orr, qi(target), qi(r[0]), S(r[1]), S(def));
 	}
 	else if (kind != NULL && (strcmp(kind, "function") == 0 || strcmp(kind, "procedure") == 0))
 	{
-		char	  **r = ebr_qrow("SELECT p.proname, n.nspname, pg_get_functiondef(p.oid) FROM pg_catalog.pg_proc p"
+		char	  **r = ebr_qrow("SELECT p.proname, n.nspname FROM pg_catalog.pg_proc p"
 								 " JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace WHERE p.oid = $1::oid", 1, oidstr(objid));
+		char	   *def = ebr_render_function(objid);
 		char	   *head = psprintf("CREATE OR REPLACE %s %s.%s(", upper_ascii(kind), qi(r[1]), qi(r[0]));
 
-		if (r[2] == NULL || strncmp(r[2], head, strlen(head)) != 0)
+		if (def == NULL || strncmp(def, head, strlen(head)) != 0)
 			ebr_raise("XX000", NULL, NULL, "unexpected function definition header for %s",
-					  S(ebr_qtext("SELECT $1::oid::regprocedure::text", 1, oidstr(objid))));
-		sql = psprintf("CREATE %s%s %s.%s(%s", orr, upper_ascii(kind), qi(target), qi(r[0]), r[2] + strlen(head));
+					  format_procedure(objid));
+		sql = psprintf("CREATE %s%s %s.%s(%s", orr, upper_ascii(kind), qi(target), qi(r[0]), def + strlen(head));
 	}
 	else if (kind != NULL && strcmp(kind, "type") == 0)
 	{
@@ -679,28 +687,58 @@ definition_sql(Oid classid, Oid objid, const char *target, const char *render_ed
 			ReleaseSysCache(tup);
 		}
 		if (typtype == TYPTYPE_COMPOSITE)
-			sql = ebr_qtext("SELECT format('CREATE TYPE %I.%I AS (%s)', $1::name, $2::name,"
-							" string_agg(format('%I %s%s', a.attname, format_type(a.atttypid, a.atttypmod),"
-							"   CASE WHEN a.attcollation <> 0 AND a.attcollation <> (SELECT typcollation FROM pg_catalog.pg_type WHERE oid = a.atttypid)"
-							"        THEN ' COLLATE ' || a.attcollation::regcollation::text ELSE '' END), ', ' ORDER BY a.attnum))"
-							" FROM pg_catalog.pg_attribute a WHERE a.attrelid = $3::oid AND a.attnum > 0 AND NOT a.attisdropped",
-							3, target, typname, oidstr(typrelid));
+		{
+			/* type names are printed under the caller's path, so they follow the edition */
+			StringInfoData buf;
+			ListCell   *lc;
+			const char *sep = "";
+
+			initStringInfo(&buf);
+			appendStringInfo(&buf, "CREATE TYPE %s.%s AS (", qi(target), qi(typname));
+			foreach(lc, ebr_qrows("SELECT a.attname, a.atttypid::text, a.atttypmod::text,"
+								  " CASE WHEN a.attcollation <> 0 AND a.attcollation <> (SELECT typcollation FROM pg_catalog.pg_type WHERE oid = a.atttypid)"
+								  "      THEN ' COLLATE ' || a.attcollation::regcollation::text END"
+								  " FROM pg_catalog.pg_attribute a WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped"
+								  " ORDER BY a.attnum", 1, oidstr(typrelid)))
+			{
+				char	  **c = (char **) lfirst(lc);
+
+				appendStringInfo(&buf, "%s%s %s%s", sep, qi(c[0]), format_type_with_typemod(stroid(c[1]), atoi(c[2])), S(c[3]));
+				sep = ", ";
+			}
+			appendStringInfoChar(&buf, ')');
+			sql = buf.data;
+		}
 		else if (typtype == TYPTYPE_ENUM)
 			sql = ebr_qtext("SELECT format('CREATE TYPE %I.%I AS ENUM (%s)', $1::name, $2::name,"
 							" string_agg(quote_literal(enumlabel), ', ' ORDER BY enumsortorder))"
 							" FROM pg_catalog.pg_enum WHERE enumtypid = $3::oid", 3, target, typname, oidstr(objid));
 		else if (typtype == TYPTYPE_DOMAIN)
-			sql = ebr_qtext("SELECT format('CREATE DOMAIN %I.%I AS %s', $1::name, t.typname, format_type(t.typbasetype, t.typtypmod))"
-							" || CASE WHEN t.typcollation <> 0 AND t.typcollation <> (SELECT typcollation FROM pg_catalog.pg_type WHERE oid = t.typbasetype)"
-							"         THEN ' COLLATE ' || t.typcollation::regcollation::text ELSE '' END"
-							" || CASE WHEN t.typdefault IS NOT NULL THEN ' DEFAULT ' || t.typdefault ELSE '' END"
-							" || CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END"
-							" || coalesce((SELECT string_agg(' CONSTRAINT ' || quote_ident(c.conname) || ' ' || pg_get_constraintdef(c.oid), '' ORDER BY c.conname)"
-							"              FROM pg_catalog.pg_constraint c WHERE c.contypid = t.oid AND c.contype = 'c'), '')"
-							" FROM pg_catalog.pg_type t WHERE t.oid = $2::oid", 2, target, oidstr(objid));
+		{
+			char	  **t = ebr_qrow("SELECT t.typname, t.typbasetype::text, t.typtypmod::text,"
+									 " CASE WHEN t.typcollation <> 0 AND t.typcollation <> (SELECT typcollation FROM pg_catalog.pg_type WHERE oid = t.typbasetype)"
+									 "      THEN ' COLLATE ' || t.typcollation::regcollation::text ELSE '' END,"
+									 " CASE WHEN t.typdefault IS NOT NULL THEN ' DEFAULT ' || t.typdefault ELSE '' END"
+									 "  || CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END"
+									 " FROM pg_catalog.pg_type t WHERE t.oid = $1::oid", 1, oidstr(objid));
+			StringInfoData buf;
+			ListCell   *lc;
+
+			initStringInfo(&buf);
+			appendStringInfo(&buf, "CREATE DOMAIN %s.%s AS %s%s%s", qi(target), qi(t[0]),
+							 format_type_with_typemod(stroid(t[1]), atoi(t[2])), S(t[3]), S(t[4]));
+			foreach(lc, ebr_qrows("SELECT c.conname, c.oid::text FROM pg_catalog.pg_constraint c"
+								  " WHERE c.contypid = $1::oid AND c.contype = 'c' ORDER BY c.conname", 1, oidstr(objid)))
+			{
+				char	  **c = (char **) lfirst(lc);
+
+				appendStringInfo(&buf, " CONSTRAINT %s %s", qi(c[0]), S(ebr_render_constraint(stroid(c[1]))));
+			}
+			sql = buf.data;
+		}
 		else
 			ebr_raise("0A000", NULL, NULL, "actualizing type %s (typtype %s) is not supported",
-					  S(ebr_qtext("SELECT $1::oid::regtype::text", 1, psprintf("%u", objid))),
+					  format_type_be(objid),
 					  typtype ? psprintf("%c", typtype) : "");
 	}
 	else
@@ -718,7 +756,7 @@ resolve(const char *kind, const char *name, Oid *classid, Oid *objid)
 	if (lk != NULL && strcmp(lk, "view") == 0)
 	{
 		*classid = RelationRelationId;
-		*objid = stroid(ebr_qtext("SELECT to_regclass($1)::oid", 1, name));
+		*objid = ebr_resolve_name(to_regclass, name);
 		if (!OidIsValid(*objid) || get_rel_relkind(*objid) != RELKIND_VIEW)
 			ebr_raise("42P01", "ORA-00942", NULL, "view \"%s\" does not exist", S(name));
 	}
@@ -727,7 +765,7 @@ resolve(const char *kind, const char *name, Oid *classid, Oid *objid)
 		const char *k;
 
 		*classid = ProcedureRelationId;
-		*objid = stroid(ebr_qtext("SELECT to_regprocedure($1)::oid", 1, name));
+		*objid = ebr_resolve_name(to_regprocedure, name);
 		k = OidIsValid(*objid) ? ebr_obj_kind(*classid, *objid) : NULL;
 		if (k == NULL || strcmp(k, lk) != 0)
 			ebr_raise("42883", "ORA-04043", NULL, "%s %s does not exist", lk, S(name));
@@ -735,7 +773,7 @@ resolve(const char *kind, const char *name, Oid *classid, Oid *objid)
 	else if (lk != NULL && strcmp(lk, "type") == 0)
 	{
 		*classid = TypeRelationId;
-		*objid = stroid(ebr_qtext("SELECT to_regtype($1)::oid", 1, name));
+		*objid = ebr_resolve_name(to_regtype, name);
 		if (!OidIsValid(*objid))
 			ebr_raise("42704", "ORA-04043", NULL, "type \"%s\" does not exist", S(name));
 	}
@@ -757,7 +795,7 @@ resolve(const char *kind, const char *name, Oid *classid, Oid *objid)
 static char *
 editioned_dependency_for(Oid classid, Oid objid, const char *schema)
 {
-	return ebr_qtext("WITH src(classid, objid) AS ("
+	char	  **r = ebr_qrow("WITH src(classid, objid) AS ("
 					 "  SELECT $1::oid, $2::oid"
 					 "  UNION ALL SELECT 'pg_attrdef'::regclass, oid FROM pg_catalog.pg_attrdef"
 					 "   WHERE $1::oid = 'pg_class'::regclass AND adrelid = $2::oid"
@@ -767,7 +805,7 @@ editioned_dependency_for(Oid classid, Oid objid, const char *schema)
 					 "   WHERE $1::oid = 'pg_class'::regclass AND indrelid = $2::oid"
 					 "  UNION ALL SELECT 'pg_rewrite'::regclass, oid FROM pg_catalog.pg_rewrite"
 					 "   WHERE $1::oid = 'pg_class'::regclass AND ev_class = $2::oid)"
-					 " SELECT pg_describe_object(d.refclassid, d.refobjid, 0)"
+					 " SELECT d.refclassid::text, d.refobjid::text"
 					 " FROM src JOIN pg_catalog.pg_depend d ON d.classid = src.classid AND d.objid = src.objid"
 					 " WHERE d.deptype = 'n' AND NOT (d.refclassid = $1::oid AND d.refobjid = $2::oid)"
 					 "   AND ebr._is_editioned(d.refclassid, d.refobjid)"
@@ -776,6 +814,8 @@ editioned_dependency_for(Oid classid, Oid objid, const char *schema)
 					 "       WHERE l.layer_schema = ebr._obj_namespace(d.refclassid, d.refobjid)"
 					 "         AND l.schema_name = $3::name))"
 					 " LIMIT 1", 3, oidstr(classid), oidstr(objid), schema);
+
+	return r ? describe(stroid(r[0]), stroid(r[1])) : NULL;
 }
 
 static char *
@@ -1502,9 +1542,10 @@ Datum
 ebr_check_noneditioned_proc(PG_FUNCTION_ARGS)
 {
 	Oid			proc = OID_ARG(0);
-	char	   *dep = ebr_qtext("SELECT pg_describe_object(d.refclassid, d.refobjid, 0) FROM pg_catalog.pg_depend d"
+	char	  **r = ebr_qrow("SELECT d.refclassid::text, d.refobjid::text FROM pg_catalog.pg_depend d"
 								" WHERE d.classid = 'pg_proc'::regclass AND d.objid = $1::oid AND d.deptype = 'n'"
 								"   AND ebr._is_editioned(d.refclassid, d.refobjid) LIMIT 1", 1, oidstr(proc));
+	char	   *dep = r ? describe(stroid(r[0]), stroid(r[1])) : NULL;
 
 	if (dep != NULL)
 		ebr_raise("42P17", "PLS-00754", "Code that is not editioned cannot use editioned views, functions or types.",

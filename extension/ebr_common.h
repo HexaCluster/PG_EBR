@@ -22,7 +22,11 @@ pg_noreturn extern void ebr_raise(const char *sqlstate, const char *oracle, cons
  * SPI helpers. Every argument is passed as text (NULL for SQL NULL) and cast in the statement
  * ($1::name, $2::text[] built with ebr_array_arg). Each call connects and finishes SPI itself.
  * The query must be a string literal: its plan is prepared once per call site and kept.
+ * They run under a fixed search_path (ebr_safe_path_begin), except ebr_exec, which runs DDL
+ * under the caller's.
  */
+extern int	ebr_safe_path_begin(void);
+extern void ebr_safe_path_end(int level);
 extern char *ebr_qtext(const char *sql, int nargs,...);	/* first column of the first row */
 extern bool ebr_qbool(const char *sql, int nargs,...);	/* first column of the first row = true */
 extern bool ebr_qbool_latest(const char *sql, int nargs,...);	/* same, with a snapshot taken now */
@@ -68,6 +72,8 @@ extern bool ebr_list_has(List *list, const char *s);
 extern bool ebr_is_effective_root(const char *edition);
 extern char *ebr_default_edition(void);
 extern char *ebr_current_edition(void);
+extern char *ebr_session_edition(void);
+extern List *ebr_path_schemas(void);
 extern void ebr_session_init(void);
 extern void ebr_set_session_edition(const char *edition);
 extern char *ebr_path_tail(void);
@@ -83,6 +89,13 @@ extern void ebr_set_local(const char *name, const char *value);
 extern char *ebr_push_path(const char *edition, const char *home);
 extern void ebr_pop_path(const char *prev);
 extern bool ebr_try(void (*fn) (void *), void *arg, char **message);
+
+/* Definitions printed, and names resolved, under the caller's search_path. */
+extern char *ebr_render_view(Oid view);
+extern char *ebr_render_function(Oid function);
+extern char *ebr_render_trigger(Oid trigger);
+extern char *ebr_render_constraint(Oid constraint);
+extern Oid	ebr_resolve_name(PGFunction fn, const char *name);
 
 /* Objects (ebr_objects.c). */
 extern const char *ebr_obj_kind(Oid classid, Oid objid);
@@ -122,6 +135,9 @@ extern Datum ebr_rebind_trigger_sql(PG_FUNCTION_ARGS);
 extern Datum ebr_after_enable(PG_FUNCTION_ARGS);
 extern Datum ebr_before_drop_edition(PG_FUNCTION_ARGS);
 extern Datum ebr_trigger_for_alter(PG_FUNCTION_ARGS);
+extern Datum ebr_drop_trigger(PG_FUNCTION_ARGS);
+extern bool ebr_lookup_visible_version(Oid classid, Oid objid, Oid *visible);
+extern bool ebr_trigger_visible_here(Oid table, const char *trigger);
 extern Datum ebr_apply_use_grants_sql(PG_FUNCTION_ARGS);
 extern Datum ebr_refresh_defaults_sql(PG_FUNCTION_ARGS);
 

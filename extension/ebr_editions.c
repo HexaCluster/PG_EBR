@@ -390,14 +390,20 @@ ebr_current_edition_sql(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(ebr_current_edition()));
 }
 
+char *
+ebr_session_edition(void)
+{
+	if (session_edition != NULL && session_edition[0] != '\0' &&
+		session_edition_user == GetUserId() && can_use_edition(session_edition))
+		return pstrdup(session_edition);
+	return ebr_current_edition();
+}
+
 PG_FUNCTION_INFO_V1(ebr_session_edition_sql);
 Datum
 ebr_session_edition_sql(PG_FUNCTION_ARGS)
 {
-	if (session_edition != NULL && session_edition[0] != '\0' &&
-		session_edition_user == GetUserId() && can_use_edition(session_edition))
-		PG_RETURN_TEXT_P(cstring_to_text(session_edition));
-	PG_RETURN_TEXT_P(cstring_to_text(ebr_current_edition()));
+	PG_RETURN_TEXT_P(cstring_to_text(ebr_session_edition()));
 }
 
 PG_FUNCTION_INFO_V1(ebr_default_edition_sql);
@@ -648,12 +654,12 @@ ebr_set_edition(PG_FUNCTION_ARGS)
 		ebr_raise("42501", "ORA-38802", "GRANT USE: CALL ebr.grant_use(edition, role).",
 				  "permission denied to use edition \"%s\"", ed);
 	if (home == NULL)
-		home = ebr_qtext("SELECT l.schema_name FROM unnest(current_schemas(false)) WITH ORDINALITY p(n, o) "
-						 "JOIN ebr.layer l ON l.layer_schema = p.n ORDER BY o LIMIT 1", 0);
+		home = ebr_qtext("SELECT l.schema_name FROM unnest(" EBR_SPLIT("$1") ") WITH ORDINALITY p(n, o) "
+						 "JOIN ebr.layer l ON l.layer_schema = p.n::name ORDER BY o LIMIT 1", 1, ebr_array_arg(ebr_path_schemas()));
 	else if (!ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.enabled_schema WHERE schema_name = $1::name)", 1, home))
 		ebr_raise("3F000", NULL, NULL, "schema \"%s\" is not enabled for editions", home);
-	ebr_qexec("SELECT set_config('search_path', $1, false)", 1,
-			  ebr_build_path(ed, home, GetConfigOption("search_path", false, false)));
+	SetConfigOption("search_path", ebr_build_path(ed, home, GetConfigOption("search_path", false, false)),
+					superuser() ? PGC_SUSET : PGC_USERSET, PGC_S_SESSION);
 	ebr_set_session_edition(ed);
 	PG_RETURN_VOID();
 }
@@ -879,13 +885,18 @@ ebr_sys_context(PG_FUNCTION_ARGS)
 	if (param != NULL && pg_strcasecmp(param, "CURRENT_EDITION_NAME") == 0)
 		v = ebr_qtext("SELECT upper($1)", 1, ebr_current_edition());
 	else if (param != NULL && pg_strcasecmp(param, "SESSION_EDITION_NAME") == 0)
-		v = ebr_qtext("SELECT upper(ebr.session_edition())", 0);
+		v = ebr_qtext("SELECT upper($1)", 1, ebr_session_edition());
 	else if (param != NULL && pg_strcasecmp(param, "CURRENT_EDITION_ID") == 0)
 		v = ebr_qtext("SELECT edition_id::text FROM ebr.edition WHERE edition_name = $1", 1, ebr_current_edition());
 	else if (param != NULL && pg_strcasecmp(param, "SESSION_EDITION_ID") == 0)
-		v = ebr_qtext("SELECT edition_id::text FROM ebr.edition WHERE edition_name = ebr.session_edition()", 0);
+		v = ebr_qtext("SELECT edition_id::text FROM ebr.edition WHERE edition_name = $1", 1, ebr_session_edition());
 	else if (param != NULL && pg_strcasecmp(param, "CURRENT_SCHEMA") == 0)
-		v = ebr_qtext("SELECT coalesce((SELECT schema_name::text FROM ebr.layer WHERE layer_schema = current_schema()), current_schema()::text)", 0);
+	{
+		List	   *schemas = ebr_path_schemas();
+
+		v = ebr_qtext("SELECT coalesce((SELECT schema_name::text FROM ebr.layer WHERE layer_schema = $1::name), $1)", 1,
+					  schemas != NIL ? (char *) linitial(schemas) : NULL);
+	}
 	else
 		ebr_raise("22023", "ORA-02003", NULL, "unsupported USERENV parameter \"%s\"", param ? param : "");
 	if (v == NULL)
