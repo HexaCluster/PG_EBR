@@ -66,8 +66,6 @@ Dictionary, tools and packaging:
 
 Known problems:
 
-  - A row trigger on an editioning view does not fire when the DML is in a
-    WITH clause, or runs inside more than 128 nested queries.
   - ebr.enable_editions() fails when a partitioned table of the schema has
     a row trigger, and row triggers on the editioning view of a
     partitioned table raise an error.

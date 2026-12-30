@@ -24,7 +24,7 @@
  *
  * 3. Row triggers on editioning views (R-21): created on the base table running the wrapper
  *    ebr._ev_trigger, which fires only for DML through the editioning view (tracked by the
- *    ExecutorStart / ExecutorEnd hooks) and converts rows to the view's columns and back.
+ *    ExecutorStart / ExecutorFinish hooks) and converts rows to the view's columns and back.
  *
  * 4. post_parse_analyze hook (same switch): references to editioned functions, procedures and
  *    views that resolved to the root version in a base schema (schema-qualified names) are
@@ -67,6 +67,7 @@
 #include "access/htup_details.h"
 #include "parser/parse_func.h"
 #include "parser/parse_type.h"
+#include "parser/parsetree.h"
 #include "tcop/utility.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -510,7 +511,7 @@ refresh_session(void)
 	elog(ERROR, "pg_ebr: session edition changed repeatedly while reading the registry");
 }
 
-static Oid	dml_via_view(Oid table);
+static Oid	dml_via_view(Oid table, const char *ev_name);
 
 PG_FUNCTION_INFO_V1(ebr_trigger_fires);
 
@@ -584,7 +585,7 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 	/* R-21: a row trigger declared on an editioning view fires only for DML through it */
 	if (v->ev_name != NULL)
 	{
-		Oid			via = dml_via_view(v->table);
+		Oid			via = dml_via_view(v->table, v->ev_name);
 
 		PG_RETURN_BOOL(OidIsValid(via) && strcmp(get_rel_name(via), v->ev_name) == 0);
 	}
@@ -928,27 +929,51 @@ ebr_apply_forward_call(int32 version, int32 batch, bool batch_given, const char 
 /* -------------------------------------------------------------------------------------------
  * Row triggers on editioning views (R-21)
  *
- * The ExecutorStart / ExecutorEnd hooks keep a stack with, for each running DML statement, the
- * editioning view it writes through (InvalidOid when it writes the table directly). A statement
- * writes through a view when the plan keeps the view's range table entry with INSERT, UPDATE or
- * DELETE permission (the rewriter keeps it for auto-updatable views; a view merely read in FROM
- * only needs SELECT). The stack is truncated when a subtransaction aborts and cleared when the
- * transaction ends.
+ * One statement can write several tables, directly or through editioning views: the main statement
+ * and each WITH clause are ModifyTable nodes of one plan. The view a node writes through is found
+ * when the executor starts, and ev_context follows the node being executed: row triggers fire, and
+ * the WHEN condition of AFTER triggers is evaluated, while the node runs. The functions of AFTER
+ * triggers run at the end of the statement (ExecutorFinish).
+ *
+ * The planner keeps the range table entry of an auto-updatable view, with INSERT, UPDATE or DELETE
+ * permission (a view merely read in FROM only needs SELECT), before the entry of the table it was
+ * replaced by, and the entries of one (sub)query stay together. So the view a node writes through
+ * is found by walking back from the node's target, up to the previous target on the same table.
  * -----------------------------------------------------------------------------------------*/
 
 static ExecutorStart_hook_type prev_ExecutorStart = NULL;
-static ExecutorEnd_hook_type prev_ExecutorEnd = NULL;
+static ExecutorFinish_hook_type prev_ExecutorFinish = NULL;
 
-#define MAX_EV_DEPTH 128
-typedef struct EvEntry
+/* A ModifyTable node of a running statement. */
+typedef struct EvTarget
 {
-	QueryDesc  *qd;
+	PlanState  *node;
 	Oid			table;
-	Oid			view;
-} EvEntry;
-static EvEntry ev_stack[MAX_EV_DEPTH];
-static int	ev_depth = 0;
-static int	ev_depth_at_level[MAX_EV_DEPTH];	/* by subtransaction nesting level */
+	Oid			view;			/* the editioning view it writes through, or InvalidOid */
+	ExecProcNodeMtd run;		/* the node's own function */
+} EvTarget;
+
+/* A running statement whose nodes are followed; allocated in, and forgotten with, its
+ * es_query_cxt. */
+typedef struct EvStatement
+{
+	EState	   *estate;
+	int			ntargets;
+	EvTarget   *targets;
+	struct EvStatement *next;
+	MemoryContextCallback callback;
+} EvStatement;
+
+static EvStatement *ev_statements = NULL;	/* most recent first */
+
+/* What is running now: one node, or the AFTER triggers of a statement, or nothing. */
+typedef struct EvContext
+{
+	EvTarget   *target;
+	EvStatement *finishing;
+} EvContext;
+
+static EvContext ev_context = {NULL, NULL};
 
 static int
 ev_index(Oid view)
@@ -959,91 +984,224 @@ ev_index(Oid view)
 	return -1;
 }
 
+/*
+ * The editioning view that the DML being executed on table goes through, or InvalidOid. When the
+ * AFTER triggers of a statement that wrote the table through several views run, ev_name tells
+ * which view the trigger belongs to.
+ */
 static Oid
-dml_via_view(Oid table)
+dml_via_view(Oid table, const char *ev_name)
 {
-	for (int i = ev_depth - 1; i >= 0; i--)
+	Oid			view = InvalidOid;
+
+	if (ev_context.target != NULL)
+		return ev_context.target->table == table ? ev_context.target->view : InvalidOid;
+	if (ev_context.finishing == NULL)
+		return InvalidOid;
+	for (int i = 0; i < ev_context.finishing->ntargets; i++)
 	{
-		if (ev_stack[i].qd != NULL)
-			return ev_stack[i].table == table ? ev_stack[i].view : InvalidOid;
+		EvTarget   *t = &ev_context.finishing->targets[i];
+		char	   *name;
+
+		if (t->table != table || !OidIsValid(t->view))
+			continue;
+		name = get_rel_name(t->view);
+		if (ev_name != NULL && name != NULL && strcmp(name, ev_name) == 0)
+			return t->view;
+		if (!OidIsValid(view))
+			view = t->view;
+	}
+	return view;
+}
+
+/* Runs instead of a followed ModifyTable node's own function. */
+static TupleTableSlot *
+ev_exec_modify_table(PlanState *pstate)
+{
+	EvContext	saved = ev_context;
+	EvTarget   *target = NULL;
+	TupleTableSlot *slot;
+
+	for (EvStatement *st = ev_statements; st != NULL && target == NULL; st = st->next)
+		if (st->estate == pstate->state)
+			for (int i = 0; i < st->ntargets; i++)
+				if (st->targets[i].node == pstate)
+					target = &st->targets[i];
+	if (target == NULL)
+		elog(ERROR, "pg_ebr: ModifyTable node not found");
+	ev_context.target = target;
+	ev_context.finishing = NULL;
+	PG_TRY();
+	{
+		slot = target->run(pstate);
+	}
+	PG_FINALLY();
+	{
+		ev_context = saved;
+	}
+	PG_END_TRY();
+	return slot;
+}
+
+static void
+ev_forget_statement(void *arg)
+{
+	for (EvStatement **p = &ev_statements; *p != NULL; p = &(*p)->next)
+		if (*p == (EvStatement *) arg)
+		{
+			*p = (*p)->next;
+			break;
+		}
+}
+
+/* The editioning view that the ModifyTable node with target range table index rti writes through. */
+static Oid
+ev_view_of_target(PlannedStmt *ps, Bitmapset *targets, Index rti)
+{
+	Oid			table = rt_fetch(rti, ps->rtable)->relid;
+
+	for (Index i = rti - 1; i > 0; i--)
+	{
+		RangeTblEntry *rte = rt_fetch(i, ps->rtable);
+
+		if (rte->rtekind != RTE_RELATION)
+			continue;
+		if (rte->relid == table && bms_is_member(i, targets))
+			break;
+		if (rte->relkind == RELKIND_VIEW && rte->perminfoindex != 0)
+		{
+			RTEPermissionInfo *pi = list_nth_node(RTEPermissionInfo, ps->permInfos, rte->perminfoindex - 1);
+			int			ev;
+
+			if ((pi->requiredPerms & (ACL_INSERT | ACL_UPDATE | ACL_DELETE)) == 0)
+				continue;
+			ev = ev_index(rte->relid);
+			if (ev >= 0 && ev_table_oid[ev] == table)
+				return rte->relid;
+		}
 	}
 	return InvalidOid;
+}
+
+/* Does the statement write through a view? */
+static bool
+writes_through_view(PlannedStmt *ps)
+{
+	ListCell   *lc;
+
+	foreach(lc, ps->rtable)
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+
+		if (rte->rtekind == RTE_RELATION && rte->relkind == RELKIND_VIEW && rte->perminfoindex != 0 &&
+			(list_nth_node(RTEPermissionInfo, ps->permInfos, rte->perminfoindex - 1)->requiredPerms &
+			 (ACL_INSERT | ACL_UPDATE | ACL_DELETE)) != 0)
+			return true;
+	}
+	return false;
+}
+
+/* Follow the ModifyTable nodes of a statement that has just been started. */
+static void
+ev_follow_statement(QueryDesc *qd)
+{
+	EState	   *estate = qd->estate;
+	List	   *nodes = NIL;
+	Bitmapset  *targets = NULL;
+	EvStatement *st;
+	ListCell   *lc;
+	MemoryContext old;
+
+	/* a WITH clause that writes is a subplan of its own, never deeper in the tree */
+	if (qd->planstate != NULL && IsA(qd->planstate, ModifyTableState))
+		nodes = lappend(nodes, qd->planstate);
+	foreach(lc, estate->es_subplanstates)
+	{
+		PlanState  *sub = (PlanState *) lfirst(lc);
+
+		if (sub != NULL && IsA(sub, ModifyTableState))
+			nodes = lappend(nodes, sub);
+	}
+	if (nodes == NIL)
+		return;
+	ensure_cache();
+	foreach(lc, nodes)
+		targets = bms_add_member(targets, ((ModifyTable *) ((PlanState *) lfirst(lc))->plan)->nominalRelation);
+
+	old = MemoryContextSwitchTo(estate->es_query_cxt);
+	st = palloc0(sizeof(EvStatement));
+	st->estate = estate;
+	st->targets = palloc0(sizeof(EvTarget) * list_length(nodes));
+	foreach(lc, nodes)
+	{
+		PlanState  *node = (PlanState *) lfirst(lc);
+		EvTarget   *t = &st->targets[st->ntargets++];
+		Index		rti = ((ModifyTable *) node->plan)->nominalRelation;
+
+		t->node = node;
+		t->table = rt_fetch(rti, qd->plannedstmt->rtable)->relid;
+		t->view = ev_view_of_target(qd->plannedstmt, targets, rti);
+		/* the node runs through ExecProcNodeReal, instrumented or not */
+		t->run = node->ExecProcNodeReal;
+	}
+	st->callback.func = ev_forget_statement;
+	st->callback.arg = st;
+	MemoryContextRegisterResetCallback(estate->es_query_cxt, &st->callback);
+	st->next = ev_statements;
+	ev_statements = st;
+	for (int i = 0; i < st->ntargets; i++)
+		st->targets[i].node->ExecProcNodeReal = ev_exec_modify_table;
+	MemoryContextSwitchTo(old);
 }
 
 static void
 ebr_ExecutorStart(QueryDesc *qd, int eflags)
 {
-	EvEntry		e = {qd, InvalidOid, InvalidOid};
 	PlannedStmt *ps = qd->plannedstmt;
 
-	if (ps->commandType == CMD_INSERT || ps->commandType == CMD_UPDATE ||
-		ps->commandType == CMD_DELETE || ps->commandType == CMD_MERGE)
-	{
-		ListCell   *lc;
-
-		foreach(lc, ps->rtable)
-		{
-			RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
-
-			if (rte->rtekind == RTE_RELATION && rte->relkind == RELKIND_VIEW && rte->perminfoindex != 0)
-			{
-				RTEPermissionInfo *pi = list_nth_node(RTEPermissionInfo, ps->permInfos, rte->perminfoindex - 1);
-
-				if ((pi->requiredPerms & (ACL_INSERT | ACL_UPDATE | ACL_DELETE)) != 0 &&
-					registry_available())
-				{
-					int			i;
-
-					ensure_cache();
-					i = ev_index(rte->relid);
-					if (i >= 0)
-					{
-						e.view = rte->relid;
-						e.table = ev_table_oid[i];
-						break;
-					}
-				}
-			}
-		}
-	}
-	if (ev_depth < MAX_EV_DEPTH)
-		ev_stack[ev_depth++] = e;
 	if (prev_ExecutorStart)
 		prev_ExecutorStart(qd, eflags);
 	else
 		standard_ExecutorStart(qd, eflags);
+	/* A statement run by a trigger of a followed one is followed too, so that its own DML is not
+	 * taken for DML through the view. */
+	if ((ps->commandType == CMD_INSERT || ps->commandType == CMD_UPDATE || ps->commandType == CMD_DELETE ||
+		 ps->commandType == CMD_MERGE || ps->hasModifyingCTE) &&
+		(ev_context.target != NULL || ev_context.finishing != NULL || writes_through_view(ps)) &&
+		registry_available())
+		ev_follow_statement(qd);
 }
 
 static void
-ebr_ExecutorEnd(QueryDesc *qd)
+ebr_ExecutorFinish(QueryDesc *qd)
 {
-	if (ev_depth > 0 && ev_stack[ev_depth - 1].qd == qd)
-		ev_depth--;
-	if (prev_ExecutorEnd)
-		prev_ExecutorEnd(qd);
-	else
-		standard_ExecutorEnd(qd);
-}
+	EvContext	saved = ev_context;
+	EvStatement *st = ev_statements;
 
-static void
-ev_xact_callback(XactEvent event, void *arg)
-{
-	if (event == XACT_EVENT_ABORT || event == XACT_EVENT_COMMIT || event == XACT_EVENT_PARALLEL_ABORT ||
-		event == XACT_EVENT_PARALLEL_COMMIT || event == XACT_EVENT_PREPARE)
-		ev_depth = 0;
-}
-
-static void
-ev_subxact_callback(SubXactEvent event, SubTransactionId mySubid, SubTransactionId parentSubid, void *arg)
-{
-	int			level = GetCurrentTransactionNestLevel();
-
-	if (level <= 0 || level >= MAX_EV_DEPTH)
+	while (st != NULL && st->estate != qd->estate)
+		st = st->next;
+	if (st == NULL)
+	{
+		if (prev_ExecutorFinish)
+			prev_ExecutorFinish(qd);
+		else
+			standard_ExecutorFinish(qd);
 		return;
-	if (event == SUBXACT_EVENT_START_SUB)
-		ev_depth_at_level[level] = ev_depth;
-	else if (event == SUBXACT_EVENT_ABORT_SUB && ev_depth > ev_depth_at_level[level])
-		ev_depth = ev_depth_at_level[level];
+	}
+	ev_context.target = NULL;
+	ev_context.finishing = st;
+	PG_TRY();
+	{
+		if (prev_ExecutorFinish)
+			prev_ExecutorFinish(qd);
+		else
+			standard_ExecutorFinish(qd);
+	}
+	PG_FINALLY();
+	{
+		ev_context = saved;
+	}
+	PG_END_TRY();
 }
 
 /* View column i (1-based) -> base table attnum, from the view's _RETURN rule. */
@@ -1165,12 +1323,30 @@ ebr_ev_trigger(PG_FUNCTION_ARGS)
 	HeapTuple	rt;
 	MemoryContext caller = CurrentMemoryContext;
 	bool		registered_ev = false;
+	char	   *ev_name = NULL;
 
 	if (!CALLED_AS_TRIGGER(fcinfo) || !TRIGGER_FIRED_FOR_ROW(td->tg_event))
 		elog(ERROR, "ebr._ev_trigger: not called as a row trigger");
 	tg = td->tg_trigger;
 	table = RelationGetRelid(td->tg_relation);
-	view = dml_via_view(table);
+
+	/* the logical trigger name, from the registry (physical names carry the edition) */
+	vtg = *tg;
+	ensure_cache();
+	for (int i = 0; i < n_versions; i++)
+		if (versions[i].trigger_oid == tg->tgoid)
+		{
+			if (versions[i].ev_name != NULL && !versions[i].nonexistent)
+			{
+				registered_ev = true;
+				ev_name = pstrdup(versions[i].ev_name);
+			}
+			/* The cache can be reset by nested DDL in the user function.
+			 * Give TG_NAME storage owned by the caller, not by cache_cxt. */
+			vtg.tgname = MemoryContextStrdup(caller, versions[i].name);
+			break;
+		}
+	view = dml_via_view(table, ev_name);
 	if (!OidIsValid(view) || tg->tgnargs < 1)
 		elog(ERROR, "ebr._ev_trigger: not fired through an editioning view");
 
@@ -1187,20 +1363,6 @@ ebr_ev_trigger(PG_FUNCTION_ARGS)
 	vtd.tg_newslot = NULL;
 	vtd.tg_updatedcols = NULL;
 
-	vtg = *tg;
-	/* the logical trigger name, from the registry (physical names carry the edition) */
-	ensure_cache();
-	vtg.tgname = tg->tgname;
-	for (int i = 0; i < n_versions; i++)
-		if (versions[i].trigger_oid == tg->tgoid)
-		{
-			if (versions[i].ev_name != NULL && !versions[i].nonexistent)
-				registered_ev = true;
-			/* The cache can be reset by nested DDL in the user function.
-			 * Give TG_NAME storage owned by the caller, not by cache_cxt. */
-			vtg.tgname = MemoryContextStrdup(caller, versions[i].name);
-			break;
-		}
 	vtg.tgnargs = tg->tgnargs - 1;
 	vtg.tgargs = tg->tgargs + 1;
 	fn = DatumGetObjectId(DirectFunctionCall1(regprocedurein, CStringGetDatum(tg->tgargs[0])));
@@ -1978,10 +2140,8 @@ _PG_init(void)
 	fmgr_hook = ebr_fmgr_hook;
 	prev_ExecutorStart = ExecutorStart_hook;
 	ExecutorStart_hook = ebr_ExecutorStart;
-	prev_ExecutorEnd = ExecutorEnd_hook;
-	ExecutorEnd_hook = ebr_ExecutorEnd;
-	RegisterXactCallback(ev_xact_callback, NULL);
-	RegisterSubXactCallback(ev_subxact_callback, NULL);
+	prev_ExecutorFinish = ExecutorFinish_hook;
+	ExecutorFinish_hook = ebr_ExecutorFinish;
 	prev_post_parse_analyze = post_parse_analyze_hook;
 	post_parse_analyze_hook = ebr_post_parse_analyze;
 	CacheRegisterSyscacheCallback(PROCOID, resolve_inval_syscache, (Datum) 0);

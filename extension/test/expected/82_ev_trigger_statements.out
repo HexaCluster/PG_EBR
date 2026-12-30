@@ -1,0 +1,230 @@
+-- R-21: row triggers on an editioning view fire for the rows written through the view, whatever
+-- part of the statement writes them, and only for those.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE TABLE a_ (id int PRIMARY KEY, x text);
+CREATE TABLE
+CREATE TABLE b_ (id int PRIMARY KEY, y text);
+CREATE TABLE
+CREATE TABLE log_ (n serial, msg text);
+CREATE TABLE
+CALL ebr.create_editioning_view($$CREATE VIEW a AS SELECT id AS aid, x AS ax FROM a_$$);
+CALL
+CALL ebr.create_editioning_view($$CREATE VIEW b AS SELECT id AS bid, y AS bz FROM b_$$);
+CALL
+CREATE FUNCTION fa() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO log_ (msg) VALUES (TG_WHEN || ' ' || TG_TABLE_NAME || ' ' || TG_OP || ' ' || coalesce(NEW.aid, OLD.aid)); RETURN coalesce(NEW, OLD); END $$;
+CREATE FUNCTION
+CREATE FUNCTION fb() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN INSERT INTO log_ (msg) VALUES (TG_WHEN || ' ' || TG_TABLE_NAME || ' ' || TG_OP || ' ' || coalesce(NEW.bid, OLD.bid)); RETURN coalesce(NEW, OLD); END $$;
+CREATE FUNCTION
+CREATE TRIGGER ta1 BEFORE INSERT OR UPDATE OR DELETE ON a FOR EACH ROW EXECUTE FUNCTION fa();
+CREATE TRIGGER
+CREATE TRIGGER ta2 AFTER INSERT OR UPDATE OR DELETE ON a FOR EACH ROW EXECUTE FUNCTION fa();
+CREATE TRIGGER
+CREATE TRIGGER tb1 BEFORE INSERT OR UPDATE OR DELETE ON b FOR EACH ROW EXECUTE FUNCTION fb();
+CREATE TRIGGER
+CREATE TRIGGER tb2 AFTER INSERT OR UPDATE OR DELETE ON b FOR EACH ROW EXECUTE FUNCTION fb();
+CREATE TRIGGER
+CREATE FUNCTION ebr_test.logged() RETURNS text LANGUAGE plpgsql AS $$
+DECLARE r text; BEGIN SELECT coalesce(string_agg(msg, ', ' ORDER BY msg), 'nothing') INTO r FROM hr.log_; DELETE FROM hr.log_; RETURN r; END $$;
+CREATE FUNCTION
+-- in a WITH clause
+WITH i AS (INSERT INTO a VALUES (1, 'x') RETURNING aid) SELECT * FROM i;
+ aid 
+-----
+   1
+(1 row)
+
+SELECT ebr_test.eq(ebr_test.logged(), 'AFTER a INSERT 1, BEFORE a INSERT 1', 'WITH, read by the statement');
+               eq                
+---------------------------------
+ ok: WITH, read by the statement
+(1 row)
+
+WITH i AS (INSERT INTO a VALUES (2, 'x')) SELECT 1 AS one;
+ one 
+-----
+   1
+(1 row)
+
+SELECT ebr_test.eq(ebr_test.logged(), 'AFTER a INSERT 2, BEFORE a INSERT 2', 'WITH, not read by the statement');
+                 eq                  
+-------------------------------------
+ ok: WITH, not read by the statement
+(1 row)
+
+WITH u AS (UPDATE a SET ax = 'u' WHERE aid = 1), d AS (DELETE FROM a WHERE aid = 2) SELECT 1 AS one;
+ one 
+-----
+   1
+(1 row)
+
+SELECT ebr_test.eq(ebr_test.logged(), 'AFTER a DELETE 2, AFTER a UPDATE 1, BEFORE a DELETE 2, BEFORE a UPDATE 1', 'UPDATE and DELETE in WITH');
+              eq               
+-------------------------------
+ ok: UPDATE and DELETE in WITH
+(1 row)
+
+-- two views in one statement
+WITH i AS (INSERT INTO a VALUES (3, 'x') RETURNING aid) INSERT INTO b SELECT aid, 'y' FROM i;
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.logged(), 'AFTER a INSERT 3, AFTER b INSERT 3, BEFORE a INSERT 3, BEFORE b INSERT 3', 'two editioning views');
+            eq            
+--------------------------
+ ok: two editioning views
+(1 row)
+
+-- the view and its table in one statement, both ways round
+WITH i AS (INSERT INTO a VALUES (4, 'view') RETURNING aid) INSERT INTO a_ SELECT aid + 1, 'direct' FROM i;
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.logged(), 'AFTER a INSERT 4, BEFORE a INSERT 4', 'view in WITH, table in the statement');
+                    eq                    
+------------------------------------------
+ ok: view in WITH, table in the statement
+(1 row)
+
+WITH i AS (INSERT INTO a_ VALUES (6, 'direct') RETURNING id) INSERT INTO a SELECT id + 1, 'view' FROM i;
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.logged(), 'AFTER a INSERT 7, BEFORE a INSERT 7', 'table in WITH, view in the statement');
+                    eq                    
+------------------------------------------
+ ok: table in WITH, view in the statement
+(1 row)
+
+-- the view is only read
+INSERT INTO a_ SELECT aid + 100, ax FROM a WHERE aid = 1;
+INSERT 0 1
+UPDATE a_ SET x = a.ax FROM a WHERE a.aid = a_.id AND a_.id = 101;
+UPDATE 1
+SELECT ebr_test.eq(ebr_test.logged(), 'nothing', 'a view that is read does not count');
+                   eq                   
+----------------------------------------
+ ok: a view that is read does not count
+(1 row)
+
+-- MERGE, ON CONFLICT and a view over the editioning view
+CREATE VIEW over_a AS SELECT aid AS oid_, ax FROM a;
+CREATE VIEW
+WITH i AS (INSERT INTO over_a VALUES (8, 'over')) SELECT 1 AS one;
+ one 
+-----
+   1
+(1 row)
+
+WITH i AS (INSERT INTO a VALUES (8, 'again') ON CONFLICT (aid) DO UPDATE SET ax = excluded.ax) SELECT 1 AS one;
+ one 
+-----
+   1
+(1 row)
+
+MERGE INTO a USING (VALUES (8), (9)) s(i) ON a.aid = s.i WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (i, 'm');
+MERGE 2
+SELECT ebr_test.eq(ebr_test.logged(),
+  'AFTER a DELETE 8, AFTER a INSERT 8, AFTER a INSERT 9, AFTER a UPDATE 8, BEFORE a DELETE 8, BEFORE a INSERT 8, BEFORE a INSERT 8, BEFORE a INSERT 9, BEFORE a UPDATE 8',
+  'view over the view, ON CONFLICT, MERGE');
+                     eq                     
+--------------------------------------------
+ ok: view over the view, ON CONFLICT, MERGE
+(1 row)
+
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) WITH i AS (INSERT INTO a VALUES (10, 'x')) INSERT INTO b VALUES (10, 'y');
+                   QUERY PLAN                    
+-------------------------------------------------
+ Insert on b_ (actual rows=0.00 loops=1)
+   CTE i
+     ->  Insert on a_ (actual rows=0.00 loops=1)
+           ->  Result (actual rows=1.00 loops=1)
+   ->  Result (actual rows=1.00 loops=1)
+ Trigger ta1$ora$base on a_: calls=1
+ Trigger ta2$ora$base on a_: calls=1
+ Trigger tb1$ora$base on b_: calls=1
+ Trigger tb2$ora$base on b_: calls=1
+(9 rows)
+
+SELECT ebr_test.eq(ebr_test.logged(), 'AFTER a INSERT 10, AFTER b INSERT 10, BEFORE a INSERT 10, BEFORE b INSERT 10', 'EXPLAIN ANALYZE');
+         eq          
+---------------------
+ ok: EXPLAIN ANALYZE
+(1 row)
+
+-- more nested queries than the old limit of 128
+CREATE FUNCTION rec(n int) RETURNS int LANGUAGE plpgsql AS $$
+DECLARE r int; BEGIN IF n = 0 THEN INSERT INTO a VALUES (11, 'deep'); RETURN 0; END IF; SELECT rec(n - 1) INTO r; RETURN r; END $$;
+CREATE FUNCTION
+SELECT rec(200);
+ rec 
+-----
+   0
+(1 row)
+
+SELECT ebr_test.eq(ebr_test.logged(), 'AFTER a INSERT 11, BEFORE a INSERT 11', '200 nested queries');
+           eq           
+------------------------
+ ok: 200 nested queries
+(1 row)
+
+-- DML of the trigger function itself: direct, through a view, and after an error
+CREATE FUNCTION fa_nested() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.aid < 1000 THEN
+    INSERT INTO a_ VALUES (NEW.aid + 1000, 'direct');
+    INSERT INTO b VALUES (NEW.aid, 'from a');
+    BEGIN INSERT INTO a VALUES (NEW.aid + 1000, 'duplicate'); EXCEPTION WHEN unique_violation THEN NULL; END;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE FUNCTION
+CREATE TRIGGER ta0 BEFORE INSERT ON a FOR EACH ROW EXECUTE FUNCTION fa_nested();
+CREATE TRIGGER
+WITH i AS (INSERT INTO a VALUES (12, 'x'), (13, 'x')) SELECT 1 AS one;
+ one 
+-----
+   1
+(1 row)
+
+SELECT ebr_test.eq(ebr_test.logged(),
+  'AFTER a INSERT 12, AFTER a INSERT 13, AFTER b INSERT 12, AFTER b INSERT 13, BEFORE a INSERT 12, BEFORE a INSERT 13, BEFORE b INSERT 12, BEFORE b INSERT 13',
+  'DML run by the trigger function');
+                 eq                  
+-------------------------------------
+ ok: DML run by the trigger function
+(1 row)
+
+-- an error leaves no context behind
+SELECT ebr_test.err($$INSERT INTO a VALUES (12, 'x')$$, '23505', 'duplicate through the view');
+                                                                err                                                                
+-----------------------------------------------------------------------------------------------------------------------------------
+ ok: duplicate through the view [23505] duplicate key value violates unique constraint "a__pkey" | Key (id)=(1012) already exists.
+(1 row)
+
+INSERT INTO a_ VALUES (14, 'direct');
+INSERT 0 1
+SELECT ebr_test.eq(ebr_test.logged(), 'nothing', 'direct DML after an error');
+              eq               
+-------------------------------
+ ok: direct DML after an error
+(1 row)
+
+-- a cursor over DML through the view, read row by row
+DO $$ DECLARE r record; BEGIN
+  FOR r IN INSERT INTO b SELECT g, 'y' FROM generate_series(20, 22) g RETURNING bid LOOP
+    INSERT INTO b_ VALUES (r.bid + 100, 'direct');
+  END LOOP; END $$;
+DO
+SELECT ebr_test.eq(ebr_test.logged(), 'AFTER b INSERT 20, AFTER b INSERT 21, AFTER b INSERT 22, BEFORE b INSERT 20, BEFORE b INSERT 21, BEFORE b INSERT 22', 'direct DML while a cursor over DML through the view is open');
+                               eq                                
+-----------------------------------------------------------------
+ ok: direct DML while a cursor over DML through the view is open
+(1 row)
+
+RESET search_path;
+RESET
