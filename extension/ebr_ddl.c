@@ -625,6 +625,7 @@ ebr_registry_changed(PG_FUNCTION_ARGS)
 		bool		allowed = nsp != NULL && relname != NULL && strcmp(nsp, "ebr") == 0 &&
 			(strcmp(relname, "edition") == 0 || strcmp(relname, "layer") == 0 ||
 			 strcmp(relname, "enabled_schema") == 0 || strcmp(relname, "setting") == 0 ||
+			 strcmp(relname, "use_grant") == 0 || strcmp(relname, "role_default") == 0 ||
 			 strcmp(relname, "trigger_version") == 0 || strcmp(relname, "editioning_view") == 0 ||
 			 strcmp(relname, "registry_gen") == 0);
 

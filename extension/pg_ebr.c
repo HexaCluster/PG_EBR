@@ -5,10 +5,11 @@
  * 1. ebr.trigger_fires(version_id): the WHEN condition of every editioned trigger version.
  *    Computed from a per-backend in-memory copy of the trigger registry and edition tree.
  *    - Registry and edition tree are reloaded after a relcache invalidation of ebr.registry_gen.
- *      Every statement that changes ebr.edition, ebr.layer, ebr.enabled_schema, ebr.setting or
- *      ebr.trigger_version touches that table (statement trigger in 95_packaging.sql), and
+ *      Every statement that changes ebr.edition, ebr.layer, ebr.enabled_schema, ebr.setting,
+ *      ebr.use_grant, ebr.role_default or ebr.trigger_version touches that table (statement trigger in 95_packaging.sql), and
  *      PostgreSQL delivers the invalidation to every backend.
- *    - The session edition is recomputed when search_path or the current user changes.
+ *    - The session edition is recomputed when search_path, the current or the outer user, a role
+ *      membership or the registry changes.
  *    - The crossedition context (R-28) and apply mode (R-29) are held in this library, never in
  *      session settings, so a session cannot fake them: crossedition trigger bodies are tracked
  *      with the fmgr hook, and apply mode is held by ebr._apply_forward() while it runs its own
@@ -138,6 +139,21 @@ static char **ev_view_name = NULL;
 static int		sess_ed = -1;
 static uint64	sess_generation = 0;
 static bool		sess_valid = false;
+
+/* What sess_ed was computed from. Anything else it depends on (USE grants, default editions, the
+ * edition tree) is in the registry, so a change bumps cache_generation; role memberships and
+ * attributes bump sess_auth_generation. */
+static char    *sess_path = NULL;
+static Oid		sess_user = InvalidOid;
+static Oid		sess_outer_user = InvalidOid;
+static uint64	sess_auth_seen = 0;
+static uint64	sess_auth_generation = 0;
+
+static void
+auth_inval_callback(Datum arg, int cacheid, uint32 hashvalue)
+{
+	sess_auth_generation++;
+}
 
 static void
 inval_callback(Datum arg, Oid relid)
@@ -439,15 +455,20 @@ ensure_cache(void)
 static void
 refresh_session(void)
 {
-	/* USE grants, role defaults and role membership can change without a
-	 * search_path change.  Re-evaluate the authorization predicate, but keep
-	 * memoized dispatch decisions until the edition or registry generation
-	 * actually changes.  SPI can run fmgr hooks; the depth guard prevents a
-	 * nested hook from resetting the cache underneath this call. */
+	/* Called for every row and trigger version: compare what the answer depends on, and ask
+	 * ebr_current_edition() only when it changed. That runs queries, which can run fmgr hooks; the
+	 * depth guard prevents a nested hook from resetting the cache underneath this call. */
+	if (sess_valid && loaded && sess_generation == cache_generation &&
+		sess_auth_seen == sess_auth_generation &&
+		sess_user == GetUserId() && sess_outer_user == GetOuterUserId() &&
+		sess_path != NULL && namespace_search_path != NULL && strcmp(sess_path, namespace_search_path) == 0)
+		return;
+
 	for (int attempt = 0; attempt < 3; attempt++)
 	{
-		uint64		generation = cache_generation;
-		int			new_ed = -1;
+		volatile uint64 generation = cache_generation;
+		uint64		auth_seen = sess_auth_generation;
+		volatile int new_ed = -1;
 
 		cache_spi_depth++;
 		PG_TRY();
@@ -471,8 +492,19 @@ refresh_session(void)
 				versions[i].memo = -1;
 			sess_ed = new_ed;
 			sess_generation = generation;
-			sess_valid = true;
 		}
+		if (sess_path == NULL || strcmp(sess_path, namespace_search_path) != 0)
+		{
+			char	   *copy = MemoryContextStrdup(TopMemoryContext, namespace_search_path);
+
+			if (sess_path != NULL)
+				pfree(sess_path);
+			sess_path = copy;
+		}
+		sess_user = GetUserId();
+		sess_outer_user = GetOuterUserId();
+		sess_auth_seen = auth_seen;
+		sess_valid = true;
 		return;
 	}
 	elog(ERROR, "pg_ebr: session edition changed repeatedly while reading the registry");
@@ -1904,5 +1936,7 @@ _PG_init(void)
 	prev_post_parse_analyze = post_parse_analyze_hook;
 	post_parse_analyze_hook = ebr_post_parse_analyze;
 	CacheRegisterSyscacheCallback(PROCOID, resolve_inval_syscache, (Datum) 0);
+	CacheRegisterSyscacheCallback(AUTHOID, auth_inval_callback, (Datum) 0);
+	CacheRegisterSyscacheCallback(AUTHMEMROLEMEM, auth_inval_callback, (Datum) 0);
 	CacheRegisterRelcacheCallback(resolve_inval_relcache, (Datum) 0);
 }

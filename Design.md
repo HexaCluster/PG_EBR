@@ -172,9 +172,9 @@ Simple catalog lookups use the system caches. Catalog queries and rendering run 
 `extension/pg_ebr.c` implements `ebr.trigger_fires` from a per-backend memory cache of the registry and the edition tree.
 
 **Keeping the cache correct**
-- Every statement that changes `ebr.edition`, `ebr.layer`, `ebr.enabled_schema`, `ebr.setting` or `ebr.trigger_version` touches the small table `ebr.registry_gen`, through a statement trigger.
+- Every statement that changes `ebr.edition`, `ebr.layer`, `ebr.enabled_schema`, `ebr.setting`, `ebr.use_grant`, `ebr.role_default`, `ebr.editioning_view` or `ebr.trigger_version` touches the small table `ebr.registry_gen`, through a statement trigger.
 - PostgreSQL delivers the resulting relcache invalidation to every backend. The library registers for it with `CacheRegisterRelcacheCallback`.
-- The session's edition is recomputed only when `search_path` or the current user changes.
+- The session's edition is recomputed only when `search_path`, the current or the outer user, a role membership or the registry changes. USE grants and role defaults are part of the registry.
 
 **Trigger context that a session cannot fake (D-026)**
 - While a crossedition trigger body runs, the existing fmgr hook keeps a context stack in library memory (`needs_fmgr_hook` marks the functions of registered crossedition trigger versions). This gives rule R-28.
