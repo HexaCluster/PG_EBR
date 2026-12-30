@@ -25,6 +25,7 @@ pg_noreturn extern void ebr_raise(const char *sqlstate, const char *oracle, cons
  */
 extern char *ebr_qtext(const char *sql, int nargs,...);	/* first column of the first row */
 extern bool ebr_qbool(const char *sql, int nargs,...);	/* first column of the first row = true */
+extern bool ebr_qbool_latest(const char *sql, int nargs,...);	/* same, with a snapshot taken now */
 extern List *ebr_qlist(const char *sql, int nargs,...);	/* first column of every row */
 extern void ebr_qexec(const char *sql, int nargs,...);	/* run a statement */
 extern void ebr_exec(const char *sql, int nargs,...);	/* run a statement built at run time (not cached) */

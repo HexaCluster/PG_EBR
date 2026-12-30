@@ -179,6 +179,7 @@ test session options; this is a test-only safeguard, not an extension setting.
 | `66` | A session cannot switch triggers off through settings |
 | `67` | Cached plans and other sessions pick up a new version or a drop in their edition |
 | `68` | Security and robustness non-regression tests for the audited fixes |
+| `75` | One function attached to a crossedition and a regular trigger by two sessions at once |
 | `scripts/test_dump_restore.sh` | `pg_dump` then `pg_restore` into a new database; the restored database must behave identically |
 
 A result becomes an expected output only after review, through `scripts/accept.sh <test>`.  The script can promote reviewed changed or new outputs, but refuses raw failures, connection errors and incomplete pg_regress runs.

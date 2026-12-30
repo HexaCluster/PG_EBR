@@ -19,6 +19,7 @@
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
+#include "utils/snapmgr.h"
 
 #include "mb/pg_wchar.h"
 
@@ -130,6 +131,7 @@ typedef enum
 {
 	Q_TEXT,
 	Q_BOOL,
+	Q_BOOL_LATEST,				/* Q_BOOL with a snapshot taken now, whatever the isolation level */
 	Q_LIST,
 	Q_EXEC,
 	Q_ROW,
@@ -175,7 +177,10 @@ qrun(QMode mode, const char *sql, bool cache, int nargs, va_list ap)
 	}
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "pg_ebr: SPI_connect failed");
-	if (cache)
+	if (mode == Q_BOOL_LATEST)
+		rc = SPI_execute_snapshot(cached_plan(sql, nargs), values, nulls, GetLatestSnapshot(), InvalidSnapshot,
+								  true, false, 1);
+	else if (cache)
 		rc = SPI_execute_plan(cached_plan(sql, nargs), values, nulls, false,
 							  (mode == Q_TEXT || mode == Q_BOOL || mode == Q_ROW) ? 1 : 0);
 	else
@@ -253,6 +258,20 @@ ebr_qbool(const char *sql, int nargs,...)
 
 	va_start(ap, nargs);
 	r = qrun(Q_BOOL, sql, true, nargs, ap);
+	va_end(ap);
+	return r != NULL && strcmp(r, "t") == 0;
+}
+
+/* ebr_qbool seeing everything committed until now, also under REPEATABLE READ: for a check made
+ * after waiting for a lock. */
+bool
+ebr_qbool_latest(const char *sql, int nargs,...)
+{
+	va_list		ap;
+	char	   *r;
+
+	va_start(ap, nargs);
+	r = qrun(Q_BOOL_LATEST, sql, true, nargs, ap);
 	va_end(ap);
 	return r != NULL && strcmp(r, "t") == 0;
 }

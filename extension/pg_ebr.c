@@ -112,7 +112,9 @@ static Version **by_id = NULL;		/* sorted by version id, for binary search */
 static int *group_start = NULL;
 static int *group_len = NULL;
 
-/* crossedition trigger functions: oid -> (kind, edition) */
+/* crossedition trigger functions: oid -> (kind, edition); XFUNC_AMBIGUOUS marks a function that is
+ * registered in more than one context */
+#define XFUNC_AMBIGUOUS '!'
 static int	n_xfuncs = 0;
 static Oid *xfunc_oid = NULL;
 static char *xfunc_kind = NULL;
@@ -328,27 +330,6 @@ load_cache(void)
 		ev_view_name[i] = spi_text(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 3);
 	}
 
-	/* A regular trigger sharing a function with a crossedition trigger is
-	 * ambiguous too: the fmgr hook only receives the function OID.  Fail
-	 * closed instead of silently assigning a context. */
-	ret = SPI_execute("SELECT tg.tgfoid FROM ebr.trigger_version tv"
-					  " JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
-					  " WHERE NOT tv.nonexistent AND tv.kind <> 'regular'"
-					  "   AND EXISTS (SELECT 1 FROM ebr.trigger_version rt"
-					  "               JOIN pg_catalog.pg_trigger rgt ON rgt.oid = rt.trigger_oid"
-					  "               WHERE rgt.tgfoid = tg.tgfoid AND rt.kind = 'regular' AND NOT rt.nonexistent)"
-					  " LIMIT 1", true, 0);
-	if (ret != SPI_OK_SELECT)
-		elog(ERROR, "pg_ebr: cannot read trigger function contexts");
-	if (SPI_processed > 0)
-	{
-		bool		isnull;
-		Oid			fn = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
-
-		ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
-						errmsg("pg_ebr: trigger function %u has mixed regular and crossedition contexts", fn)));
-	}
-
 	ret = SPI_execute("SELECT tg.tgfoid, tv.kind, tv.edition_name "
 					  "FROM ebr.trigger_version tv JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid "
 					  "WHERE tv.kind <> 'regular' AND NOT tv.nonexistent ORDER BY tg.tgfoid, tv.version_id", true, 0);
@@ -378,12 +359,11 @@ load_cache(void)
 					break;
 			if (j < n_xfuncs)
 			{
-				/* One fmgr invocation has only a function OID.  Refuse an
-				 * ambiguous legacy registry instead of silently choosing one
-				 * of its trigger contexts. */
+				/* One fmgr invocation has only a function OID: a function used in
+				 * two contexts is ambiguous.  Only that function is refused, when
+				 * it is called; an error here would fail every query. */
 				if (xfunc_kind[j] != k || xfunc_ed[j] != e)
-					ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
-									errmsg("pg_ebr: crossedition function %u has conflicting trigger contexts", fn)));
+					xfunc_kind[j] = XFUNC_AMBIGUOUS;
 				continue;
 			}
 			xfunc_oid[n_xfuncs] = fn;
@@ -391,6 +371,26 @@ load_cache(void)
 			xfunc_ed[n_xfuncs] = e;
 			n_xfuncs++;
 		}
+	}
+
+	/* A regular trigger sharing a function with a crossedition trigger is
+	 * ambiguous too: the fmgr hook only receives the function OID. */
+	ret = SPI_execute("SELECT DISTINCT tg.tgfoid FROM ebr.trigger_version tv"
+					  " JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
+					  " WHERE NOT tv.nonexistent AND tv.kind <> 'regular'"
+					  "   AND EXISTS (SELECT 1 FROM ebr.trigger_version rt"
+					  "               JOIN pg_catalog.pg_trigger rgt ON rgt.oid = rt.trigger_oid"
+					  "               WHERE rgt.tgfoid = tg.tgfoid AND rt.kind = 'regular' AND NOT rt.nonexistent)", true, 0);
+	if (ret != SPI_OK_SELECT)
+		elog(ERROR, "pg_ebr: cannot read trigger function contexts");
+	for (uint64 i = 0; i < SPI_processed; i++)
+	{
+		bool		isnull;
+		Oid			fn = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 1, &isnull));
+
+		for (int j = 0; j < n_xfuncs; j++)
+			if (xfunc_oid[j] == fn)
+				xfunc_kind[j] = XFUNC_AMBIGUOUS;
 	}
 
 	by_id = MemoryContextAllocZero(cache_cxt, sizeof(Version *) * Max(n_versions, 1));
@@ -680,6 +680,13 @@ ebr_fmgr_hook(FmgrHookEventType event, FmgrInfo *flinfo, Datum *private)
 			i = xfunc_index(flinfo->fn_oid);
 			if (i >= 0)
 			{
+				/* Fail closed, for this function only: every other query keeps
+				 * working, including the DROP TRIGGER that repairs it. */
+				if (xfunc_kind[i] == XFUNC_AMBIGUOUS)
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("trigger function %s is used in more than one trigger context", format_procedure(flinfo->fn_oid)),
+							 errhint("Drop one of its triggers, or give each edition and direction its own function.")));
 				if (xt_depth >= MAX_XT_DEPTH)
 					elog(ERROR, "pg_ebr: too many nested crossedition trigger calls");
 				xt_kind[xt_depth] = xfunc_kind[i];

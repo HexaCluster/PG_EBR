@@ -18,6 +18,7 @@
 #include "miscadmin.h"
 #include "nodes/parsenodes.h"
 #include "tcop/pquery.h"
+#include "storage/lmgr.h"
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
@@ -243,13 +244,17 @@ static void
 check_crossedition_function_context(Oid function, const char *edition, const char *kind, const char *schema,
 									Oid table, const char *logical)
 {
+	/* Two sessions may attach the same function at the same time.  Wait for the
+	 * other one, then look at what it committed. */
+	LockDatabaseObject(ProcedureRelationId, function, 0, ShareUpdateExclusiveLock);
+
 	/* Regular triggers may share a function with other regular triggers, but
 	 * not with a crossedition trigger: the fmgr hook keys its context by
 	 * function OID.  Conversely, a crossedition trigger cannot reuse a function
 	 * already attached to a regular trigger. */
 	if (streq(kind, "regular"))
 	{
-		if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version tv"
+		if (ebr_qbool_latest("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version tv"
 							 " JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
 							 " WHERE tg.tgfoid = $1::oid AND tv.kind <> 'regular' AND NOT tv.nonexistent)",
 						  1, oidstr(function)))
@@ -257,7 +262,7 @@ check_crossedition_function_context(Oid function, const char *edition, const cha
 					  "crossedition trigger function %s is already used in another context", function_identity(function));
 		return;
 	}
-	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version tv"
+	if (ebr_qbool_latest("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version tv"
 					 " JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
 					 " WHERE tg.tgfoid = $1::oid AND NOT tv.nonexistent"
 					 "   AND (tv.kind <> $2 OR tv.edition_name <> $3 OR tv.schema_name <> $4::name)"
