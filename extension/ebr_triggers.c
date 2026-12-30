@@ -417,6 +417,7 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 	return id;
 }
 
+/* Is this table's schema enabled with editioned triggers? */
 static bool
 table_has_editioned_triggers(Oid table)
 {
@@ -532,31 +533,6 @@ nearest_version(Oid table, const char *trigger, const char *cur)
 					" ORDER BY c.i LIMIT 1", 3, oidstr(table), trigger, cur);
 }
 
-PG_FUNCTION_INFO_V1(ebr_physical_trigger_name_sql);
-Datum
-ebr_physical_trigger_name_sql(PG_FUNCTION_ARGS)
-{
-	char	   *v = physical_trigger_name(NAME_ARG_OR_NULL(0), TEXT_ARG_OR_NULL(1), TEXT_ARG_OR_NULL(2));
-	Name		nm;
-
-	if (v == NULL)
-		PG_RETURN_NULL();
-	nm = (Name) palloc0(NAMEDATALEN);
-	namestrcpy(nm, v);
-	PG_RETURN_NAME(nm);
-}
-
-PG_FUNCTION_INFO_V1(ebr_session_chain_sql);
-Datum
-ebr_session_chain_sql(PG_FUNCTION_ARGS)
-{
-	char	   *v = ebr_qtext("SELECT ebr._chain($1)::text", 1, ebr_current_edition());
-
-	if (v == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_DATUM(OidInputFunctionCall(F_ARRAY_IN, v, TEXTOID, -1));
-}
-
 PG_FUNCTION_INFO_V1(ebr_versioned_triggerdef_sql);
 Datum
 ebr_versioned_triggerdef_sql(PG_FUNCTION_ARGS)
@@ -606,16 +582,6 @@ ebr_pin_crossedition_function(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
-PG_FUNCTION_INFO_V1(ebr_version_trigger_sql);
-Datum
-ebr_version_trigger_sql(PG_FUNCTION_ARGS)
-{
-	char	   *id = version_trigger(OID_ARG(0), TEXT_ARG_OR_NULL(1), TEXT_ARG_OR_NULL(2),
-									 !PG_ARGISNULL(3) && PG_GETARG_BOOL(3), NAME_ARG_OR_NULL(4));
-
-	PG_RETURN_INT32(atoi(id));
-}
-
 /* Re-apply the crossedition pinning after CREATE OR REPLACE of a crossedition trigger function. */
 PG_FUNCTION_INFO_V1(ebr_repin_crossedition);
 Datum
@@ -647,13 +613,6 @@ ebr_repin_crossedition(PG_FUNCTION_ARGS)
 		pin_crossedition_function(function, v[0], v[1], v[2]);
 	}
 	PG_RETURN_VOID();
-}
-
-PG_FUNCTION_INFO_V1(ebr_table_has_editioned_triggers_sql);
-Datum
-ebr_table_has_editioned_triggers_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_BOOL(!PG_ARGISNULL(0) && table_has_editioned_triggers(PG_GETARG_OID(0)));
 }
 
 PG_FUNCTION_INFO_V1(ebr_on_trigger_ddl);
@@ -705,22 +664,6 @@ ebr_on_trigger_ddl(PG_FUNCTION_ARGS)
 							"([^a-zA-Z0-9_])", "\\\\\\1", "\"?(\\s|$)");
 		(void) version_trigger(trigger, ebr_current_edition(), kind, replace, NULL);
 	}
-	PG_RETURN_VOID();
-}
-
-PG_FUNCTION_INFO_V1(ebr_ancestor_trigger_visible_sql);
-Datum
-ebr_ancestor_trigger_visible_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_BOOL(ancestor_trigger_visible(PG_ARGISNULL(0) ? NULL : oidstr(PG_GETARG_OID(0)),
-											NAME_ARG_OR_NULL(1), TEXT_ARG_OR_NULL(2)));
-}
-
-PG_FUNCTION_INFO_V1(ebr_forget_version_sql);
-Datum
-ebr_forget_version_sql(PG_FUNCTION_ARGS)
-{
-	forget_version(PG_ARGISNULL(0) ? NULL : psprintf("%d", PG_GETARG_INT32(0)));
 	PG_RETURN_VOID();
 }
 
@@ -1001,13 +944,6 @@ register_editioning_view(Oid view, bool read_only)
 		set_read_only_trigger(view, true);
 	sync_ev_view_name(view);
 	ebr_registry_write_off();
-}
-
-PG_FUNCTION_INFO_V1(ebr_validate_editioning_view_sql);
-Datum
-ebr_validate_editioning_view_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_OID(validate_editioning_view(OID_ARG(0)));
 }
 
 PG_FUNCTION_INFO_V1(ebr_register_editioning_view_sql);

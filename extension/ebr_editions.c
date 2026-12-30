@@ -148,23 +148,6 @@ text_array_datum(List *items)
 }
 
 static Datum
-name_array_datum(List *items)
-{
-	int			n = list_length(items);
-	Datum	   *elems = palloc(sizeof(Datum) * Max(n, 1));
-	ListCell   *lc;
-
-	foreach(lc, items)
-	{
-		Name		nm = (Name) palloc0(NAMEDATALEN);
-
-		namestrcpy(nm, (char *) lfirst(lc));
-		elems[foreach_current_index(lc)] = NameGetDatum(nm);
-	}
-	return PointerGetDatum(construct_array_builtin(elems, n, NAMEOID));
-}
-
-static Datum
 name_datum(const char *s)
 {
 	Name		nm = (Name) palloc0(NAMEDATALEN);
@@ -176,35 +159,6 @@ name_datum(const char *s)
 /* -------------------------------------------------------------------------------------------
  * SQL-callable helpers (used by the SQL and PL/pgSQL parts that are not ported yet)
  * -----------------------------------------------------------------------------------------*/
-
-PG_FUNCTION_INFO_V1(ebr_raise_sql);
-Datum
-ebr_raise_sql(PG_FUNCTION_ARGS)
-{
-	char	   *state = TEXT_ARG_OR_NULL(0);
-	char	   *msg = TEXT_ARG_OR_NULL(1);
-	char	   *oracle = TEXT_ARG_OR_NULL(2);
-	char	   *hint = TEXT_ARG_OR_NULL(3);
-
-	if (hint != NULL && hint[0] == '\0')
-		hint = NULL;
-	ebr_raise(state ? state : "P0001", oracle, hint, "%s", msg ? msg : "");
-	PG_RETURN_VOID();
-}
-
-PG_FUNCTION_INFO_V1(ebr_norm_edition_sql);
-Datum
-ebr_norm_edition_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_TEXT_P(cstring_to_text(ebr_norm_edition(TEXT_ARG_OR_NULL(0))));
-}
-
-PG_FUNCTION_INFO_V1(ebr_edition_sql);
-Datum
-ebr_edition_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_TEXT_P(cstring_to_text(ebr_edition(TEXT_ARG_OR_NULL(0))));
-}
 
 PG_FUNCTION_INFO_V1(ebr_chain_sql);
 Datum
@@ -226,25 +180,6 @@ ebr_descendants_sql(PG_FUNCTION_ARGS)
 	if (d == NIL)
 		PG_RETURN_NULL();
 	PG_RETURN_DATUM(text_array_datum(d));
-}
-
-PG_FUNCTION_INFO_V1(ebr_leaf_sql);
-Datum
-ebr_leaf_sql(PG_FUNCTION_ARGS)
-{
-	char	   *v = ebr_qtext("SELECT e.edition_name FROM ebr.edition e "
-							  "WHERE NOT EXISTS (SELECT 1 FROM ebr.edition c WHERE c.parent_name = e.edition_name)", 0);
-
-	if (v == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_TEXT_P(cstring_to_text(v));
-}
-
-PG_FUNCTION_INFO_V1(ebr_is_effective_root_sql);
-Datum
-ebr_is_effective_root_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_BOOL(ebr_is_effective_root(TEXT_ARG_OR_NULL(0)));
 }
 
 /* (schema_name name, edition_name text) of a layer schema; NULL when not managed. */
@@ -273,80 +208,11 @@ ebr_layer_info_sql(PG_FUNCTION_ARGS)
 	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }
 
-PG_FUNCTION_INFO_V1(ebr_layer_of_sql);
-Datum
-ebr_layer_of_sql(PG_FUNCTION_ARGS)
-{
-	char	   *v;
-
-	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
-		PG_RETURN_NULL();
-	v = ebr_qtext("SELECT layer_schema FROM ebr.layer WHERE schema_name = $1::name AND edition_name = $2",
-				  2, NAME_ARG_OR_NULL(0), TEXT_ARG_OR_NULL(1));
-	if (v == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_DATUM(name_datum(v));
-}
-
-PG_FUNCTION_INFO_V1(ebr_is_managed_schema_sql);
-Datum
-ebr_is_managed_schema_sql(PG_FUNCTION_ARGS)
-{
-	if (PG_ARGISNULL(0))
-		PG_RETURN_BOOL(false);
-	PG_RETURN_BOOL(ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.layer WHERE layer_schema = $1::name)", 1, NAME_ARG_OR_NULL(0)));
-}
-
 PG_FUNCTION_INFO_V1(ebr_path_entries_sql);
 Datum
 ebr_path_entries_sql(PG_FUNCTION_ARGS)
 {
 	PG_RETURN_DATUM(text_array_datum(ebr_path_entries(TEXT_ARG_OR_NULL(0))));
-}
-
-PG_FUNCTION_INFO_V1(ebr_path_ident_sql);
-Datum
-ebr_path_ident_sql(PG_FUNCTION_ARGS)
-{
-	if (PG_ARGISNULL(0))
-		PG_RETURN_NULL();
-	PG_RETURN_TEXT_P(cstring_to_text(ebr_path_ident(TEXT_ARG_OR_NULL(0))));
-}
-
-PG_FUNCTION_INFO_V1(ebr_chain_layers_sql);
-Datum
-ebr_chain_layers_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_DATUM(name_array_datum(ebr_chain_layers(TEXT_ARG_OR_NULL(0), NAME_ARG_OR_NULL(1))));
-}
-
-PG_FUNCTION_INFO_V1(ebr_build_path_sql);
-Datum
-ebr_build_path_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_TEXT_P(cstring_to_text(ebr_build_path(TEXT_ARG_OR_NULL(0), NAME_ARG_OR_NULL(1), TEXT_ARG_OR_NULL(2))));
-}
-
-PG_FUNCTION_INFO_V1(ebr_path_tail_sql);
-Datum
-ebr_path_tail_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_TEXT_P(cstring_to_text(ebr_path_tail()));
-}
-
-PG_FUNCTION_INFO_V1(ebr_internal_sql);
-Datum
-ebr_internal_sql(PG_FUNCTION_ARGS)
-{
-	ebr_set_internal(!PG_ARGISNULL(0) && PG_GETARG_BOOL(0));
-	PG_RETURN_VOID();
-}
-
-PG_FUNCTION_INFO_V1(ebr_in_internal_sql);
-Datum
-ebr_in_internal_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_BOOL(ebr_in_internal());
 }
 
 /* -------------------------------------------------------------------------------------------
@@ -381,13 +247,6 @@ static bool
 can_use_edition(const char *ed)
 {
 	return ebr_can_use_edition(GetUserId(), ed);
-}
-
-PG_FUNCTION_INFO_V1(ebr_can_use_edition_sql);
-Datum
-ebr_can_use_edition_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_BOOL(can_use_edition(TEXT_ARG_OR_NULL(0)));
 }
 
 PG_FUNCTION_INFO_V1(ebr_current_edition_sql);
@@ -518,13 +377,6 @@ create_layer(const char *schema, const char *edition)
 	ebr_set_internal(false);
 	ebr_qexec("INSERT INTO ebr.layer VALUES ($1, $2::name, $3::name)", 3, edition, schema, layer);
 	return layer;
-}
-
-PG_FUNCTION_INFO_V1(ebr_create_layer_sql);
-Datum
-ebr_create_layer_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_DATUM(name_datum(create_layer(NAME_ARG_OR_NULL(0), TEXT_ARG_OR_NULL(1))));
 }
 
 /* Re-apply stored default editions (database and roles). */
@@ -742,13 +594,6 @@ edition_has_objects(const char *ed)
 					 " OR EXISTS (SELECT 1 FROM ebr.trigger_version WHERE edition_name = $1 AND NOT nonexistent)", 1, ed);
 }
 
-PG_FUNCTION_INFO_V1(ebr_edition_has_objects_sql);
-Datum
-ebr_edition_has_objects_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_BOOL(edition_has_objects(TEXT_ARG_OR_NULL(0)));
-}
-
 /*
  * DROP EDITION name [CASCADE]: the public procedure is SECURITY DEFINER.  It uses the caller's
  * search_path only for the in-use check, then switches to a fixed safe path for the implementation
@@ -874,7 +719,7 @@ ebr_grant_admin(PG_FUNCTION_ARGS)
 	if (PG_ARGISNULL(0))
 		ebr_raise("22004", NULL, NULL, "role name must not be null");
 	ebr_exec(psprintf("GRANT EXECUTE ON PROCEDURE ebr.create_edition(text, text), ebr.drop_edition(text, boolean), "
-					   "ebr._drop_edition(text, boolean), ebr.clean_unusable_editions(), ebr.enable_editions(name, text[], boolean), "
+					   "ebr.clean_unusable_editions(), ebr.enable_editions(name, text[], boolean), "
 					   "ebr.set_default_edition(text, name), ebr.grant_use(text, name), ebr.revoke_use(text, name) TO %s",
 					   quote_identifier(NAME_ARG_OR_NULL(0))), 0);
 	PG_RETURN_VOID();

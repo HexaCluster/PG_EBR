@@ -14,13 +14,6 @@ CREATE TABLE ebr.editioning_view (
 );
 GRANT SELECT ON ebr.editioning_view TO PUBLIC;
 
--- Check that view p_view is a pure projection of one table of its own schema (E08 rules).
-CREATE FUNCTION ebr._validate_editioning_view(p_view oid) RETURNS oid
-LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_validate_editioning_view_sql';
-
-CREATE FUNCTION ebr._register_editioning_view(p_view oid, p_read_only boolean DEFAULT false) RETURNS void
-LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_register_editioning_view_sql';
-
 -- CREATE [OR REPLACE] EDITIONING VIEW name AS SELECT ... FROM table
 CREATE PROCEDURE ebr.create_editioning_view(p_ddl text)
 LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_create_editioning_view';
@@ -29,17 +22,9 @@ LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_create_editioning_view';
 CREATE FUNCTION ebr._read_only_view() RETURNS trigger
 LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_read_only_view';
 
-CREATE FUNCTION ebr._set_read_only_trigger(p_view oid, p_on boolean) RETURNS void
-LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_set_read_only_trigger_sql';
-
 -- ALTER VIEW name READ ONLY | READ WRITE (editioning views only, per edition)
 CREATE PROCEDURE ebr.set_editioning_view_read_only(p_view text, p_read_only boolean)
 LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_set_editioning_view_read_only';
-
--- Called from the DDL event trigger for every view statement in a layer.
--- p_replaced: a CREATE [OR REPLACE] of a view that existed before the statement.
-CREATE FUNCTION ebr._on_view_ddl(p_view oid, p_replaced boolean) RETURNS void
-LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_on_view_ddl';
 
 -- DBA_EDITIONING_VIEWS_AE / DBA_EDITIONING_VIEWS
 CREATE VIEW ebr.editioning_views_ae AS
@@ -56,12 +41,6 @@ LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_create_crossedition_trigger';
 -- CREATE TRIGGER ... FOLLOWS t, ... (regular editioned triggers; PRECEDES is refused, ORA-25025)
 CREATE PROCEDURE ebr.create_trigger(p_ddl text, follows text DEFAULT NULL, precedes text DEFAULT NULL)
 LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_create_trigger';
-
--- Applies a forward crossedition trigger to rows of its table with only that trigger firing.
--- Implemented in C (pg_ebr.c): it builds its own UPDATE from the registry and the catalogs and
--- runs it with the caller's privileges. Returns {last key, rows}.
-CREATE FUNCTION ebr._apply_forward(p_version integer, p_batch integer, p_after text) RETURNS text[]
-LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_apply_forward';
 
 -- DBMS_SQL.PARSE(..., apply_crossedition_trigger => ...): run a no-op update of every row with
 -- only this forward trigger firing (R-29). With batch_size, commits after each batch (the
@@ -86,10 +65,6 @@ LANGUAGE c STABLE STRICT AS 'MODULE_PATHNAME', 'ebr_ev_column_map';
 -- user's own trigger arguments.
 CREATE FUNCTION ebr._ev_trigger() RETURNS trigger
 LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_ev_trigger';
-
-CREATE FUNCTION ebr._create_ev_trigger(p_view oid, p_name name, p_before boolean, p_events integer,
-                                       p_columns text[], p_function oid, p_args text[], p_replace boolean)
-RETURNS void LANGUAGE c VOLATILE AS 'MODULE_PATHNAME', 'ebr_create_ev_trigger';
 
 -- The base table of an editioning view (for DROP TRIGGER name ON view).
 CREATE FUNCTION ebr._ev_base_table(p_view oid) RETURNS oid

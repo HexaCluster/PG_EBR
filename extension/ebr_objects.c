@@ -85,31 +85,6 @@ describe(Oid classid, Oid objid)
 	return getObjectDescription(&addr, true);
 }
 
-/* A row type result built from text values (NULL pointers are NULLs). */
-static Datum
-row_result(FunctionCallInfo fcinfo, char **values)
-{
-	TupleDesc	tupdesc;
-
-	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
-		elog(ERROR, "pg_ebr: return type must be a row type");
-	return HeapTupleGetDatum(BuildTupleFromCStrings(TupleDescGetAttInMetadata(BlessTupleDesc(tupdesc)), values));
-}
-
-static List *
-text_array_list(ArrayType *arr)
-{
-	Datum	   *elems;
-	bool	   *nulls;
-	int			n;
-	List	   *l = NIL;
-
-	deconstruct_array_builtin(arr, TEXTOID, &elems, &nulls, &n);
-	for (int i = 0; i < n; i++)
-		l = lappend(l, nulls[i] ? NULL : text_to_cstring(DatumGetTextPP(elems[i])));
-	return l;
-}
-
 /* -------------------------------------------------------------------------------------------
  * Classification
  * -----------------------------------------------------------------------------------------*/
@@ -873,12 +848,20 @@ editioned_dependency_for(Oid classid, Oid objid, const char *schema)
 	return r ? describe(stroid(r[0]), stroid(r[1])) : NULL;
 }
 
+/*
+ * First editioned object that a non-editioned relation (table, matview, index, foreign table)
+ * depends on, through its columns, defaults, constraints, indexes or rewrite rules.
+ */
 static char *
 editioned_dependency(Oid relid)
 {
 	return editioned_dependency_for(RelationRelationId, relid, NULL);
 }
 
+/*
+ * For enable_editions: the first non-editioned relation anywhere that depends on an object of
+ * p_schema that is (now) editioned.
+ */
 char *
 ebr_first_violation(const char *schema)
 {
@@ -1278,17 +1261,6 @@ ebr_obj_kind_sql(PG_FUNCTION_ARGS)
 	PG_RETURN_TEXT_P(cstring_to_text(k));
 }
 
-PG_FUNCTION_INFO_V1(ebr_kind_type_sql);
-Datum
-ebr_kind_type_sql(PG_FUNCTION_ARGS)
-{
-	const char *k = kind_type(TEXT_ARG_OR_NULL(0));
-
-	if (k == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_TEXT_P(cstring_to_text(k));
-}
-
 static Datum
 name_datum(const char *s)
 {
@@ -1310,18 +1282,6 @@ ebr_obj_namespace_sql(PG_FUNCTION_ARGS)
 	if (n == NULL)
 		PG_RETURN_NULL();
 	PG_RETURN_DATUM(name_datum(n));
-}
-
-PG_FUNCTION_INFO_V1(ebr_editionable_types_sql);
-Datum
-ebr_editionable_types_sql(PG_FUNCTION_ARGS)
-{
-	char	   *v = PG_ARGISNULL(0) ? NULL :
-		ebr_qtext("SELECT editionable_types::text FROM ebr.enabled_schema WHERE schema_name = $1::name", 1, NAME_ARG_OR_NULL(0));
-
-	if (v == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_DATUM(OidInputFunctionCall(F_ARRAY_IN, v, TEXTOID, -1));
 }
 
 PG_FUNCTION_INFO_V1(ebr_is_editioned_sql);
@@ -1381,49 +1341,6 @@ ebr_is_marker_sql(PG_FUNCTION_ARGS)
 	PG_RETURN_BOOL(is_marker(PG_GETARG_OID(0), PG_GETARG_OID(1), false));
 }
 
-PG_FUNCTION_INFO_V1(ebr_visible_version_sql);
-Datum
-ebr_visible_version_sql(PG_FUNCTION_ARGS)
-{
-	Oid			o;
-	char	   *ed;
-	char	   *values[2] = {NULL, NULL};
-
-	if (visible_version(NAME_ARG_OR_NULL(0), TEXT_ARG_OR_NULL(1), NAME_ARG_OR_NULL(2), TEXT_ARG_OR_NULL(3),
-						PG_ARGISNULL(4) ? NIL : text_array_list(PG_GETARG_ARRAYTYPE_P(4)), &o, &ed))
-	{
-		values[0] = oidstr(o);
-		values[1] = ed;
-	}
-	PG_RETURN_DATUM(row_result(fcinfo, values));
-}
-
-PG_FUNCTION_INFO_V1(ebr_identity_sql);
-Datum
-ebr_identity_sql(PG_FUNCTION_ARGS)
-{
-	Identity	id = identity(OID_ARG(0), OID_ARG(1));
-	char	   *values[3] = {(char *) id.cls, id.name, id.args};
-
-	PG_RETURN_DATUM(row_result(fcinfo, values));
-}
-
-PG_FUNCTION_INFO_V1(ebr_covered_version_sql);
-Datum
-ebr_covered_version_sql(PG_FUNCTION_ARGS)
-{
-	Oid			o;
-	char	   *ed;
-	char	   *values[2] = {NULL, NULL};
-
-	if (covered_version(OID_ARG(0), OID_ARG(1), &o, &ed))
-	{
-		values[0] = oidstr(o);
-		values[1] = ed;
-	}
-	PG_RETURN_DATUM(row_result(fcinfo, values));
-}
-
 PG_FUNCTION_INFO_V1(ebr_nonexistent_relation);
 Datum
 ebr_nonexistent_relation(PG_FUNCTION_ARGS)
@@ -1445,63 +1362,6 @@ ebr_invalid_relation(PG_FUNCTION_ARGS)
 			 errdetail_internal("It could not be re-bound after a dependency changed: %s. Redefine it in this edition. Oracle equivalent: ORA-04063",
 								S(TEXT_ARG_OR_NULL(2)))));
 	PG_RETURN_NULL();
-}
-
-PG_FUNCTION_INFO_V1(ebr_create_marker_sql);
-Datum
-ebr_create_marker_sql(PG_FUNCTION_ARGS)
-{
-	create_marker(PG_ARGISNULL(0) ? NULL : psprintf("%d", PG_GETARG_INT32(0)));
-	PG_RETURN_VOID();
-}
-
-PG_FUNCTION_INFO_V1(ebr_add_marker_sql);
-Datum
-ebr_add_marker_sql(PG_FUNCTION_ARGS)
-{
-	add_marker(NAME_ARG_OR_NULL(0), TEXT_ARG_OR_NULL(1), OID_ARG(2), OID_ARG(3), TEXT_ARG_OR_NULL(4), TEXT_ARG_OR_NULL(5));
-	PG_RETURN_VOID();
-}
-
-PG_FUNCTION_INFO_V1(ebr_push_path_sql);
-Datum
-ebr_push_path_sql(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_TEXT_P(cstring_to_text(ebr_push_path(TEXT_ARG_OR_NULL(0), NAME_ARG_OR_NULL(1))));
-}
-
-PG_FUNCTION_INFO_V1(ebr_pop_path_sql);
-Datum
-ebr_pop_path_sql(PG_FUNCTION_ARGS)
-{
-	ebr_pop_path(TEXT_ARG_OR_NULL(0));
-	PG_RETURN_VOID();
-}
-
-PG_FUNCTION_INFO_V1(ebr_definition_sql_sql);
-Datum
-ebr_definition_sql_sql(PG_FUNCTION_ARGS)
-{
-	char	   *sql = definition_sql(OID_ARG(0), OID_ARG(1), NAME_ARG_OR_NULL(2), TEXT_ARG_OR_NULL(3),
-									 !PG_ARGISNULL(4) && PG_GETARG_BOOL(4));
-
-	if (sql == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_TEXT_P(cstring_to_text(sql));
-}
-
-PG_FUNCTION_INFO_V1(ebr_resolve_sql);
-Datum
-ebr_resolve_sql(PG_FUNCTION_ARGS)
-{
-	Oid			classid;
-	Oid			objid;
-	char	   *values[2];
-
-	resolve(TEXT_ARG_OR_NULL(0), TEXT_ARG_OR_NULL(1), &classid, &objid);
-	values[0] = oidstr(classid);
-	values[1] = oidstr(objid);
-	PG_RETURN_DATUM(row_result(fcinfo, values));
 }
 
 /* Public actualize/drop_object commands and implicit hook actualization cross the internal
@@ -1572,17 +1432,6 @@ ebr_drop_object(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
-PG_FUNCTION_INFO_V1(ebr_editioned_dependency_sql);
-Datum
-ebr_editioned_dependency_sql(PG_FUNCTION_ARGS)
-{
-	char	   *d = PG_ARGISNULL(0) ? NULL : editioned_dependency(PG_GETARG_OID(0));
-
-	if (d == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_TEXT_P(cstring_to_text(d));
-}
-
 PG_FUNCTION_INFO_V1(ebr_check_noneditioned);
 Datum
 ebr_check_noneditioned(PG_FUNCTION_ARGS)
@@ -1610,105 +1459,6 @@ ebr_check_noneditioned_proc(PG_FUNCTION_ARGS)
 	if (dep != NULL)
 		ebr_raise("42P17", "PLS-00754", "Code that is not editioned cannot use editioned views, functions or types.",
 				  "%s depends on editioned object %s", S(describe(ProcedureRelationId, proc)), dep);
-	PG_RETURN_VOID();
-}
-
-PG_FUNCTION_INFO_V1(ebr_first_violation_sql);
-Datum
-ebr_first_violation_sql(PG_FUNCTION_ARGS)
-{
-	char	   *v = ebr_first_violation(NAME_ARG_OR_NULL(0));
-
-	if (v == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_TEXT_P(cstring_to_text(v));
-}
-
-PG_FUNCTION_INFO_V1(ebr_acl_target_sql);
-Datum
-ebr_acl_target_sql(PG_FUNCTION_ARGS)
-{
-	char	   *v = acl_target(OID_ARG(0), OID_ARG(1));
-
-	if (v == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_TEXT_P(cstring_to_text(v));
-}
-
-PG_FUNCTION_INFO_V1(ebr_acl_of_sql);
-Datum
-ebr_acl_of_sql(PG_FUNCTION_ARGS)
-{
-	char	   *v = acl_of(OID_ARG(0), OID_ARG(1));
-
-	if (v == NULL)
-		PG_RETURN_NULL();
-	PG_RETURN_DATUM(OidInputFunctionCall(F_ARRAY_IN, v, ACLITEMOID, -1));
-}
-
-PG_FUNCTION_INFO_V1(ebr_owner_of_sql);
-Datum
-ebr_owner_of_sql(PG_FUNCTION_ARGS)
-{
-	Oid			o = owner_of(OID_ARG(0), OID_ARG(1));
-
-	if (!OidIsValid(o))
-		PG_RETURN_NULL();
-	PG_RETURN_OID(o);
-}
-
-PG_FUNCTION_INFO_V1(ebr_copy_acl_sql);
-Datum
-ebr_copy_acl_sql(PG_FUNCTION_ARGS)
-{
-	copy_acl(OID_ARG(0), OID_ARG(1), OID_ARG(2));
-	PG_RETURN_VOID();
-}
-
-PG_FUNCTION_INFO_V1(ebr_on_new_version_sql);
-Datum
-ebr_on_new_version_sql(PG_FUNCTION_ARGS)
-{
-	on_new_version(OID_ARG(0), OID_ARG(1));
-	PG_RETURN_VOID();
-}
-
-PG_FUNCTION_INFO_V1(ebr_early_bound_dependents_sql);
-Datum
-ebr_early_bound_dependents_sql(PG_FUNCTION_ARGS)
-{
-	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
-	List	   *rows;
-	ListCell   *lc;
-
-	InitMaterializedSRF(fcinfo, 0);
-	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
-		return (Datum) 0;
-	rows = ebr_qrows(EARLY_BOUND_SQL, 2, oidstr(PG_GETARG_OID(0)), oidstr(PG_GETARG_OID(1)));
-	foreach(lc, rows)
-	{
-		char	  **r = (char **) lfirst(lc);
-		Datum		values[2] = {ObjectIdGetDatum(stroid(r[0])), ObjectIdGetDatum(stroid(r[1]))};
-		bool		nulls[2] = {false, false};
-
-		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
-	}
-	return (Datum) 0;
-}
-
-PG_FUNCTION_INFO_V1(ebr_exec_in_edition_sql);
-Datum
-ebr_exec_in_edition_sql(PG_FUNCTION_ARGS)
-{
-	exec_in_edition(TEXT_ARG_OR_NULL(0), TEXT_ARG_OR_NULL(1), NAME_ARG_OR_NULL(2));
-	PG_RETURN_VOID();
-}
-
-PG_FUNCTION_INFO_V1(ebr_rebind_dependents_sql);
-Datum
-ebr_rebind_dependents_sql(PG_FUNCTION_ARGS)
-{
-	rebind_dependents(OID_ARG(0), OID_ARG(1), OID_ARG(2));
 	PG_RETURN_VOID();
 }
 
@@ -1741,6 +1491,7 @@ ebr_visible_version(const char *schema, const char *cls, const char *name, const
 	return visible_version(schema, cls, name, args, editions, objid, edition);
 }
 
+/* (class, name, argtypes) of an existing object. */
 void
 ebr_identity(Oid classid, Oid objid, const char **cls, char **name, char **args)
 {
@@ -1751,24 +1502,37 @@ ebr_identity(Oid classid, Oid objid, const char **cls, char **name, char **args)
 	*args = id.args;
 }
 
+/* Create (or re-create) the marker object for a registry row and record its oid. */
 void
 ebr_create_marker(const char *marker_id)
 {
 	create_marker(marker_id);
 }
 
+/*
+ * Register and create a marker covering object (p_classid, p_objid) in the current edition's
+ * layer of its schema. p_objid is the covered (ancestor) version, used for kind and result type.
+ */
 void
 ebr_add_marker(const char *schema, const char *edition, Oid classid, Oid objid, const char *status, const char *message)
 {
 	add_marker(schema, edition, classid, objid, status, message);
 }
 
+/*
+ * CREATE [OR REPLACE] statement that re-creates object (p_classid, p_objid) in schema p_target,
+ * rendered as seen from edition p_render_edition.
+ */
 char *
 ebr_definition_sql(Oid classid, Oid objid, const char *target, const char *render_edition, bool replace)
 {
 	return definition_sql(classid, objid, target, render_edition, replace);
 }
 
+/*
+ * Called for a new object in a layer that covers an ancestor version: plans, grants, editioning
+ * view registration, then re-binding of dependents (60_dependents.sql).
+ */
 void
 ebr_on_new_version(Oid classid, Oid objid)
 {
@@ -1781,6 +1545,7 @@ ebr_editionable_has(const char *schema, const char *type)
 	return editionable_has(schema, type);
 }
 
+/* The editionable-type name a kind belongs to (aggregates are functions). */
 const char *
 ebr_kind_type(const char *kind)
 {

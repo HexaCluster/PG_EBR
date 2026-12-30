@@ -123,26 +123,10 @@ marker_drop_sql(char **m)
 	" ) s"
 
 /* Snapshot of the objects in all child layers, as ",<class><oid>@<nspoid>," entries. */
-PG_FUNCTION_INFO_V1(ebr_layer_snapshot);
-Datum
-ebr_layer_snapshot(PG_FUNCTION_ARGS)
-{
-	PG_RETURN_TEXT_P(cstring_to_text(S(ebr_qtext(LAYER_SNAPSHOT_SQL, 0))));
-}
-
 static const char *
 class_letter(Oid classid)
 {
 	return classid == ProcedureRelationId ? "p" : classid == RelationRelationId ? "c" : classid == TypeRelationId ? "t" : "x";
-}
-
-PG_FUNCTION_INFO_V1(ebr_class_letter);
-Datum
-ebr_class_letter(PG_FUNCTION_ARGS)
-{
-	if (PG_ARGISNULL(0))
-		PG_RETURN_TEXT_P(cstring_to_text("x"));
-	PG_RETURN_TEXT_P(cstring_to_text(class_letter(PG_GETARG_OID(0))));
 }
 
 /* Remember which registry rows were genuine markers before a DROP removes
@@ -375,14 +359,6 @@ restore_lifted(void)
 	ebr_registry_write_off();
 }
 
-PG_FUNCTION_INFO_V1(ebr_restore_lifted);
-Datum
-ebr_restore_lifted(PG_FUNCTION_ARGS)
-{
-	restore_lifted();
-	PG_RETURN_VOID();
-}
-
 /* Move a non-editioned object created in a child layer to its base schema (D-007). */
 static void
 relocate(Oid classid, Oid objid, const char *kind, const char *base)
@@ -413,14 +389,6 @@ relocate(Oid classid, Oid objid, const char *kind, const char *base)
 	ebr_set_internal(true);
 	ebr_exec(stmt, 0);
 	ebr_set_internal(false);
-}
-
-PG_FUNCTION_INFO_V1(ebr_relocate);
-Datum
-ebr_relocate(PG_FUNCTION_ARGS)
-{
-	relocate(OID_ARG(0), OID_ARG(1), PG_ARGISNULL(2) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(2)), NAME_ARG_OR_NULL(3));
-	PG_RETURN_VOID();
 }
 
 static bool
@@ -1160,17 +1128,6 @@ ebr_lookup_visible_version(Oid classid, Oid objid, Oid *visible)
 	return true;
 }
 
-PG_FUNCTION_INFO_V1(ebr_visible_version_oid);
-Datum
-ebr_visible_version_oid(PG_FUNCTION_ARGS)
-{
-	Oid			vis;
-
-	if (PG_ARGISNULL(1) || !ebr_lookup_visible_version(OID_ARG(0), OID_ARG(1), &vis))
-		PG_RETURN_NULL();
-	PG_RETURN_OID(vis);
-}
-
 /* Does the current edition see trigger name on table (logical name, not dropped there)? */
 bool
 ebr_trigger_visible_here(Oid table, const char *trigger)
@@ -1180,16 +1137,6 @@ ebr_trigger_visible_here(Oid table, const char *trigger)
 }
 
 /* Base schemas of editions-enabled schemas (where root versions live), for the hook's pre-check. */
-PG_FUNCTION_INFO_V1(ebr_base_schema_oids);
-Datum
-ebr_base_schema_oids(PG_FUNCTION_ARGS)
-{
-	char	   *v = ebr_qtext("SELECT coalesce(array_agg(n.oid), '{}')::text FROM ebr.enabled_schema s"
-							  " JOIN pg_catalog.pg_namespace n ON n.nspname = s.schema_name", 0);
-
-	PG_RETURN_DATUM(OidInputFunctionCall(F_ARRAY_IN, v, OIDOID, -1));
-}
-
 /* CREATE NONEDITIONABLE FUNCTION | PROCEDURE | VIEW | TYPE | TRIGGER ... (R-09, D-033) */
 PG_FUNCTION_INFO_V1(ebr_create_noneditionable);
 Datum

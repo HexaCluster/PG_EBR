@@ -108,34 +108,18 @@ ALTER FUNCTION app.pin_fn() RESET search_path;
 SET ROLE regress_ebr_app;
 CALL ebr.set_edition('v3');
 SELECT ebr_test.err($$CALL ebr.create_crossedition_trigger('forward', $dd$CREATE TRIGGER pin_attack BEFORE INSERT ON app.pin_t FOR EACH ROW EXECUTE FUNCTION app.pin_fn()$dd$)$$, '42501', 'table owner cannot pin another role function', 'permission denied');
-SELECT ebr_test.err($$SELECT ebr._pin_crossedition_function('app.pin_fn()'::regprocedure::oid, 'v3', 'forward', 'app')$$, '42501', 'pin helper is revoked', 'permission denied');
 RESET ROLE;
 SELECT ebr_test.eq((SELECT proconfig FROM pg_proc WHERE oid = 'app.pin_fn()'::regprocedure) IS NULL, true, 'unauthorized pin left proconfig unchanged');
 
--- Mutating internal SQL entry points are not public API.
-SET ROLE regress_ebr_app;
-SELECT ebr_test.err($$SELECT ebr._version_trigger(0, 'v2', 'regular', false, 'x')$$, '42501', '_version_trigger revoked', 'permission denied');
-SELECT ebr_test.err($$SELECT ebr._exec_in_edition('SELECT 1', 'v2', NULL)$$, '42501', '_exec_in_edition revoked', 'permission denied');
-SELECT ebr_test.err($$SELECT ebr._actualize_if_inherited(0, 0)$$, '42501', '_actualize_if_inherited revoked', 'permission denied');
-SELECT ebr_test.err($$SELECT ebr._forget_version(1)$$, '42501', '_forget_version revoked', 'permission denied');
-SELECT ebr_test.err($$SELECT ebr._apply_forward(1, 0, NULL)$$, '42501', '_apply_forward revoked', 'permission denied');
-SELECT ebr_test.err($$SELECT ebr._restore_lifted()$$, '42501', '_restore_lifted revoked', 'permission denied');
-RESET ROLE;
-
--- Internal event, registry and plan helpers are not executable SQL API.
-SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'ebr._registry_changed()', 'EXECUTE'), false, '_registry_changed revoked');
-SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'ebr._on_ddl_start()', 'EXECUTE'), false, '_on_ddl_start revoked');
-SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'ebr._on_ddl_end()', 'EXECUTE'), false, '_on_ddl_end revoked');
-SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'ebr._on_sql_drop()', 'EXECUTE'), false, '_on_sql_drop revoked');
-SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'ebr._on_view_ddl(oid,boolean)', 'EXECUTE'), false, '_on_view_ddl revoked');
-SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'ebr._on_trigger_ddl(text,oid)', 'EXECUTE'), false, '_on_trigger_ddl revoked');
-SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'ebr._on_trigger_drop(oid)', 'EXECUTE'), false, '_on_trigger_drop revoked');
-SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'ebr._create_layer(name,text)', 'EXECUTE'), false, '_create_layer revoked');
-SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'ebr._push_path(text,name)', 'EXECUTE'), false, '_push_path revoked');
-SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'ebr._apply_use_grants()', 'EXECUTE'), false, '_apply_use_grants revoked');
-SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'ebr._refresh_defaults()', 'EXECUTE'), false, '_refresh_defaults revoked');
-SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'ebr._invalidate_plans(oid,oid)', 'EXECUTE'), false, '_invalidate_plans revoked');
-SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'ebr._flush_plan_invalidations()', 'EXECUTE'), false, '_flush_plan_invalidations revoked');
+-- What an ordinary user can execute in schema ebr, and with which rights: a new function shows up here.
+SELECT p.oid::regprocedure AS executable_by_public, p.prosecdef AS definer
+FROM pg_proc p
+WHERE p.pronamespace = 'ebr'::regnamespace
+  AND has_function_privilege('regress_ebr_app', p.oid, 'EXECUTE')
+ORDER BY p.oid::regprocedure::text COLLATE "C";
+SELECT count(*) AS definer_functions_without_search_path FROM pg_proc p
+WHERE p.pronamespace = 'ebr'::regnamespace AND p.prosecdef AND p.proname <> 'drop_edition'
+  AND NOT coalesce(array_to_string(p.proconfig, ',') LIKE '%search_path=pg_catalog, pg_temp%', false);
 
 -- A forged row naming another role's object is not a marker.
 BEGIN;
@@ -239,9 +223,8 @@ SELECT ebr_test.eq((SELECT count(*) FROM ev_log)::int, 0, 'rebound row trigger i
 INSERT INTO ev VALUES (2, 'view');
 SELECT ebr_test.eq((SELECT count(*) FROM ev_log)::int, 1, 'rebound row trigger fires through view');
 
--- Short SQLSTATE input is safe, and rollback disarms uninstall preparation.
+-- Rollback disarms uninstall preparation.
 RESET ROLE;
-SELECT ebr_test.err($$SELECT ebr._raise('', 'x')$$, 'XX000', 'short SQLSTATE uses fallback', 'x');
 
 -- A preparation made inside an aborted subtransaction must not survive.
 BEGIN;

@@ -29,6 +29,7 @@
 
 #include "ebr_common.h"
 
+/* Raise with the closest SQLSTATE and the Oracle code in DETAIL (D-013). */
 void
 ebr_raise(const char *sqlstate, const char *oracle, const char *hint, const char *fmt,...)
 {
@@ -701,6 +702,7 @@ ebr_norm_edition(const char *raw)
 	return n;
 }
 
+/* Resolve an existing edition name. */
 char *
 ebr_edition(const char *raw)
 {
@@ -1056,6 +1058,7 @@ ebr_layer_info(const char *nsp, char **schema, char **edition)
 	return true;
 }
 
+/* Layer schema of (schema, edition). */
 char *
 ebr_layer_of(const char *schema, const char *edition)
 {
@@ -1078,6 +1081,10 @@ ebr_set_local(const char *name, const char *value)
 							 GUC_ACTION_LOCAL, true, 0, false);
 }
 
+/*
+ * Evaluate a definition under the search_path of an edition, so that names that resolve the
+ * same way print unqualified. Returns the previous search_path so the caller can restore it.
+ */
 char *
 ebr_push_path(const char *edition, const char *home)
 {

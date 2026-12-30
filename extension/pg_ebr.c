@@ -597,6 +597,10 @@ static int	n_pending_inval = 0;
 static Oid	pending_classid[MAX_PENDING_INVAL];
 static Oid	pending_objid[MAX_PENDING_INVAL];
 
+/*
+ * Make every backend re-plan cached plans that used an object version (C, pg_ebr.c; L-21).
+ * Recorded here, sent by _flush_plan_invalidations at the end of pg_ebr's processing.
+ */
 PG_FUNCTION_INFO_V1(ebr_invalidate_plans);
 
 Datum
@@ -1429,6 +1433,10 @@ hooks_active(void)
 	return true;
 }
 
+/*
+ * Oracle R-12: ALTER / COMMENT / GRANT / OWNER TO on an inherited object first gives the current
+ * edition its own copy. Returns true when a copy was made.
+ */
 static void
 actualize_if_inherited(Oid classid, Oid objid)
 {
@@ -1437,6 +1445,10 @@ actualize_if_inherited(Oid classid, Oid objid)
 								   ObjectIdGetDatum(classid), ObjectIdGetDatum(objid));
 }
 
+/*
+ * A schema-qualified GRANT / REVOKE names one particular version; refuse it when that version
+ * belongs to another edition than the session's (the change would leak into that edition).
+ */
 static void
 guard_qualified_change(Oid classid, Oid objid)
 {
