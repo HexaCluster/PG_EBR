@@ -328,6 +328,27 @@ load_cache(void)
 		ev_view_name[i] = spi_text(SPI_tuptable->vals[i], SPI_tuptable->tupdesc, 3);
 	}
 
+	/* A regular trigger sharing a function with a crossedition trigger is
+	 * ambiguous too: the fmgr hook only receives the function OID.  Fail
+	 * closed instead of silently assigning a context. */
+	ret = SPI_execute("SELECT tg.tgfoid FROM ebr.trigger_version tv"
+					  " JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
+					  " WHERE NOT tv.nonexistent AND tv.kind <> 'regular'"
+					  "   AND EXISTS (SELECT 1 FROM ebr.trigger_version rt"
+					  "               JOIN pg_catalog.pg_trigger rgt ON rgt.oid = rt.trigger_oid"
+					  "               WHERE rgt.tgfoid = tg.tgfoid AND rt.kind = 'regular' AND NOT rt.nonexistent)"
+					  " LIMIT 1", true, 0);
+	if (ret != SPI_OK_SELECT)
+		elog(ERROR, "pg_ebr: cannot read trigger function contexts");
+	if (SPI_processed > 0)
+	{
+		bool		isnull;
+		Oid			fn = DatumGetObjectId(SPI_getbinval(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1, &isnull));
+
+		ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("pg_ebr: trigger function %u has mixed regular and crossedition contexts", fn)));
+	}
+
 	ret = SPI_execute("SELECT tg.tgfoid, tv.kind, tv.edition_name "
 					  "FROM ebr.trigger_version tv JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid "
 					  "WHERE tv.kind <> 'regular' AND NOT tv.nonexistent ORDER BY tg.tgfoid, tv.version_id", true, 0);

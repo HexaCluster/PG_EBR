@@ -241,6 +241,20 @@ static void
 check_crossedition_function_context(Oid function, const char *edition, const char *kind, const char *schema,
 									Oid table, const char *logical)
 {
+	/* Regular triggers may share a function with other regular triggers, but
+	 * not with a crossedition trigger: the fmgr hook keys its context by
+	 * function OID.  Conversely, a crossedition trigger cannot reuse a function
+	 * already attached to a regular trigger. */
+	if (streq(kind, "regular"))
+	{
+		if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version tv"
+							 " JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
+							 " WHERE tg.tgfoid = $1::oid AND tv.kind <> 'regular' AND NOT tv.nonexistent)",
+						  1, oidstr(function)))
+			ebr_raise("42710", NULL, "Use a distinct trigger function for each edition, direction and schema.",
+					  "crossedition trigger function %s is already used in another context", function_identity(function));
+		return;
+	}
 	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version tv"
 					 " JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
 					 " WHERE tg.tgfoid = $1::oid AND NOT tv.nonexistent"
@@ -291,9 +305,8 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 	existing = ebr_qrow("SELECT nonexistent::text, physical_name FROM ebr.trigger_version"
 						" WHERE table_oid = $1::oid::regclass AND trigger_name = $2::name AND edition_name = $3",
 						3, tgrelid, logical, edition);
-	if (!streq(kind, "regular"))
-		check_crossedition_function_context((Oid) strtoul(tgfoid, NULL, 10), edition, kind, nspname,
-										(Oid) strtoul(tgrelid, NULL, 10), logical);
+	check_crossedition_function_context((Oid) strtoul(tgfoid, NULL, 10), edition, kind, nspname,
+									(Oid) strtoul(tgrelid, NULL, 10), logical);
 	if (existing != NULL && streq(existing[0], "false"))
 	{
 		if (!replace)
@@ -369,14 +382,15 @@ forget_version(const char *version)
 	ebr_registry_write_off();
 }
 
-/* Copy a regular trigger version so that it runs the new version of its function. In place
- * when p_edition is the version's own. */
+/* Rebind a trigger version so that it runs the new version of its function.
+ * Copy it when p_edition is an ancestor; rebind in place when it is the
+ * version's own edition. */
 static void
 rebind_trigger(const char *version, const char *edition, const char *render_edition)
 {
 	char	   *prev = ebr_save_internal();
 	char	  **v = ebr_qrow("SELECT version_id::text, edition_name, physical_name, trigger_name, schema_name, table_name,"
-							 " table_oid::oid::text, trigger_oid::text, ev_view_name::text FROM ebr.trigger_version WHERE version_id = $1::integer",
+							 " table_oid::oid::text, trigger_oid::text, ev_view_name::text, kind FROM ebr.trigger_version WHERE version_id = $1::integer",
 							 1, version);
 	char	   *prev_path;
 	char	   *id;
@@ -384,11 +398,13 @@ rebind_trigger(const char *version, const char *edition, const char *render_edit
 	char	   *def;
 	char	   *tgenabled;
 	char	   *ev_name;
+	char	   *kind;
 	bool		in_place;
 
 	if (v == NULL)
 		elog(ERROR, "pg_ebr: trigger version %s not found", S(version));
 	ev_name = v[8];
+	kind = v[9];
 	tgenabled = v[7] != NULL ?
 		ebr_qtext("SELECT tgenabled::text FROM pg_catalog.pg_trigger WHERE oid = $1::oid", 1, v[7]) : NULL;
 	ebr_registry_write_on();
@@ -401,12 +417,12 @@ rebind_trigger(const char *version, const char *edition, const char *render_edit
 	}
 	else
 	{
-		physical = physical_trigger_name(v[3], edition, "regular");
+		physical = physical_trigger_name(v[3], edition, kind);
 		id = ebr_qtext("INSERT INTO ebr.trigger_version (table_oid, schema_name, table_name, trigger_name, edition_name, kind, physical_name, ev_view_name)"
-					   " VALUES ($1::oid::regclass, $2, $3, $4, $5, 'regular', $6, $7::name)"
+					   " VALUES ($1::oid::regclass, $2, $3, $4, $5, $6, $7, $8::name)"
 					   " ON CONFLICT (table_oid, trigger_name, edition_name)"
-					   " DO UPDATE SET physical_name = excluded.physical_name, nonexistent = false, ev_view_name = excluded.ev_view_name"
-					   " RETURNING version_id", 7, v[6], v[4], v[5], v[3], edition, physical, ev_name);
+					   " DO UPDATE SET kind = excluded.kind, physical_name = excluded.physical_name, nonexistent = false, ev_view_name = excluded.ev_view_name"
+					   " RETURNING version_id", 8, v[6], v[4], v[5], v[3], edition, kind, physical, ev_name);
 	}
 	def = versioned_triggerdef((Oid) strtoul(S(v[7]), NULL, 10), physical, id);
 	ebr_pop_path(prev_path);
@@ -534,6 +550,15 @@ ebr_repin_crossedition(PG_FUNCTION_ARGS)
 				  " WHERE tg.tgfoid = $1::oid AND tv.kind <> 'regular' AND NOT tv.nonexistent", 1, oidstr(function)))
 		ebr_raise("55000", NULL, "Use a distinct trigger function for each edition, direction and schema.",
 				  "crossedition trigger function %s has conflicting trigger contexts", function_identity(function));
+	if (ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version tv"
+					  " JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
+					  " WHERE tg.tgfoid = $1::oid AND tv.kind <> 'regular' AND NOT tv.nonexistent"
+					  "   AND EXISTS (SELECT 1 FROM ebr.trigger_version rt"
+					  "               JOIN pg_catalog.pg_trigger rgt ON rgt.oid = rt.trigger_oid"
+					  "               WHERE rgt.tgfoid = tg.tgfoid AND rt.kind = 'regular' AND NOT rt.nonexistent))",
+				  1, oidstr(function)))
+		ebr_raise("55000", NULL, "Use a distinct trigger function for each edition, direction and schema.",
+				  "crossedition trigger function %s has mixed regular and crossedition contexts", function_identity(function));
 	foreach(lc, ebr_qrows("SELECT DISTINCT tv.edition_name, tv.kind, tv.schema_name::text"
 						  " FROM ebr.trigger_version tv JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
 						  " WHERE tg.tgfoid = $1::oid AND tv.kind <> 'regular'", 1, oidstr(function)))

@@ -1,0 +1,74 @@
+-- Lot 1: enable-time dependency checks and dictionary coverage.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA app;
+CREATE SCHEMA
+CREATE SCHEMA other;
+CREATE SCHEMA
+CREATE SCHEMA clean;
+CREATE SCHEMA
+CREATE SCHEMA unrelated;
+CREATE SCHEMA
+CREATE FUNCTION app.f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+CREATE FUNCTION
+CREATE VIEW other.v AS SELECT app.f() AS x;
+CREATE VIEW
+CREATE FUNCTION unrelated.f() RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;
+CREATE FUNCTION
+CREATE VIEW other.unrelated_v AS SELECT unrelated.f() AS x;
+CREATE VIEW
+-- A non-editioned view in another schema depends on app.f, which becomes
+-- editioned here.  The unrelated dependency must not be blamed for app.
+SELECT ebr_test.err($$CALL ebr.enable_editions('app')$$, '42P17', 'enable refuses a shared relation dependency', 'depends on');
+                                                                                   err                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: enable refuses a shared relation dependency [42P17] cannot enable editions for schema "app": view other.v depends on function app.f() | Oracle equivalent: ORA-38819
+(1 row)
+
+CALL ebr.enable_editions('app', force => true);
+CALL
+-- The remaining app violation must not block an unrelated schema.
+CALL ebr.enable_editions('clean');
+CALL
+CREATE TABLE app.t(id int);
+CREATE TABLE
+SELECT ebr_test.eq(
+  (SELECT count(*)::int FROM ebr.objects_ae
+   WHERE owner = 'app' AND object_name = 't' AND edition_name IS NULL AND object_type = 'TABLE'),
+  1, 'objects_ae includes shared tables');
+                  eq                   
+---------------------------------------
+ ok: objects_ae includes shared tables
+(1 row)
+
+SELECT ebr_test.eq(
+  (SELECT count(*)::int FROM ebr.objects_ae
+   WHERE owner = 'other' AND object_name = 'v' AND edition_name IS NULL),
+  1, 'objects_ae includes non-editioned views');
+                     eq                      
+---------------------------------------------
+ ok: objects_ae includes non-editioned views
+(1 row)
+
+SELECT ebr_test.eq(
+  (SELECT count(*)::int FROM ebr.objects
+   WHERE owner = 'app' AND object_name = 't' AND edition_name IS NULL),
+  1, 'objects includes shared tables visible to the session');
+                            eq                             
+-----------------------------------------------------------
+ ok: objects includes shared tables visible to the session
+(1 row)
+
+SELECT ebr_test.eq(
+  (SELECT count(*)::int FROM ebr.objects
+   WHERE owner = 'app' AND object_name = 'f' AND edition_name = 'ora$base'),
+  1, 'objects includes the visible root routine');
+                      eq                       
+-----------------------------------------------
+ ok: objects includes the visible root routine
+(1 row)
+
+RESET search_path;
+RESET

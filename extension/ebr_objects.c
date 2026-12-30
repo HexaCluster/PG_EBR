@@ -724,32 +724,73 @@ resolve(const char *kind, const char *name, Oid *classid, Oid *objid)
  * ORA-38818: non-editioned objects may not depend on editioned ones
  * -----------------------------------------------------------------------------------------*/
 
+/* Return an editioned object depended on by classid/objid.  When schema is
+ * non-NULL, only dependencies on objects of that base schema count.  The
+ * source rows for relations include their defaults, constraints, indexes and
+ * rewrite rules; routines have their own pg_depend row. */
+static char *
+editioned_dependency_for(Oid classid, Oid objid, const char *schema)
+{
+	return ebr_qtext("WITH src(classid, objid) AS ("
+					 "  SELECT $1::oid, $2::oid"
+					 "  UNION ALL SELECT 'pg_attrdef'::regclass, oid FROM pg_catalog.pg_attrdef"
+					 "   WHERE $1::oid = 'pg_class'::regclass AND adrelid = $2::oid"
+					 "  UNION ALL SELECT 'pg_constraint'::regclass, oid FROM pg_catalog.pg_constraint"
+					 "   WHERE $1::oid = 'pg_class'::regclass AND conrelid = $2::oid"
+					 "  UNION ALL SELECT 'pg_class'::regclass, indexrelid FROM pg_catalog.pg_index"
+					 "   WHERE $1::oid = 'pg_class'::regclass AND indrelid = $2::oid"
+					 "  UNION ALL SELECT 'pg_rewrite'::regclass, oid FROM pg_catalog.pg_rewrite"
+					 "   WHERE $1::oid = 'pg_class'::regclass AND ev_class = $2::oid)"
+					 " SELECT pg_describe_object(d.refclassid, d.refobjid, 0)"
+					 " FROM src JOIN pg_catalog.pg_depend d ON d.classid = src.classid AND d.objid = src.objid"
+					 " WHERE d.deptype = 'n' AND NOT (d.refclassid = $1::oid AND d.refobjid = $2::oid)"
+					 "   AND ebr._is_editioned(d.refclassid, d.refobjid)"
+					 "   AND ($3::name IS NULL OR EXISTS ("
+					 "       SELECT 1 FROM ebr.layer l"
+					 "       WHERE l.layer_schema = ebr._obj_namespace(d.refclassid, d.refobjid)"
+					 "         AND l.schema_name = $3::name))"
+					 " LIMIT 1", 3, oidstr(classid), oidstr(objid), schema);
+}
+
 static char *
 editioned_dependency(Oid relid)
 {
-	return ebr_qtext("WITH src(classid, objid) AS ("
-					 "  SELECT 'pg_class'::regclass::oid, $1::oid"
-					 "  UNION ALL SELECT 'pg_attrdef'::regclass, oid FROM pg_catalog.pg_attrdef WHERE adrelid = $1::oid"
-					 "  UNION ALL SELECT 'pg_constraint'::regclass, oid FROM pg_catalog.pg_constraint WHERE conrelid = $1::oid"
-					 "  UNION ALL SELECT 'pg_class'::regclass, indexrelid FROM pg_catalog.pg_index WHERE indrelid = $1::oid"
-					 "  UNION ALL SELECT 'pg_rewrite'::regclass, oid FROM pg_catalog.pg_rewrite WHERE ev_class = $1::oid)"
-					 " SELECT pg_describe_object(d.refclassid, d.refobjid, 0)"
-					 " FROM src JOIN pg_catalog.pg_depend d ON d.classid = src.classid AND d.objid = src.objid"
-					 " WHERE d.deptype = 'n' AND NOT (d.refclassid = 'pg_class'::regclass AND d.refobjid = $1::oid)"
-					 "   AND ebr._is_editioned(d.refclassid, d.refobjid)"
-					 " LIMIT 1", 1, oidstr(relid));
+	return editioned_dependency_for(RelationRelationId, relid, NULL);
 }
 
 char *
 ebr_first_violation(const char *schema)
 {
-	(void) schema;				/* any relation anywhere may depend on the schema's objects */
-	return ebr_qtext("SELECT format('%s depends on %s', pg_describe_object('pg_class'::regclass, c.oid, 0), ebr._editioned_dependency(c.oid))"
-					 " FROM pg_catalog.pg_class c"
-					 " WHERE c.relkind IN ('r', 'p', 'm', 'f', 'i', 'I')"
-					 "   AND c.relnamespace NOT IN (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname IN ('pg_catalog', 'information_schema', 'ebr'))"
-					 "   AND ebr._editioned_dependency(c.oid) IS NOT NULL"
-					 " ORDER BY c.oid LIMIT 1", 0);
+	ListCell   *lc;
+
+	/* Only non-editioned objects are violations.  Look at relations (including
+	 * views and sequences) and routines, and restrict the referenced object to
+	 * the schema being enabled.  Dependencies on another enabled schema must
+	 * not prevent this enable operation. */
+	foreach(lc, ebr_qlist("SELECT c.oid::text FROM pg_catalog.pg_class c"
+						  " WHERE c.relkind IN ('r', 'p', 'm', 'f', 'i', 'I', 'v', 'S')"
+						  "   AND c.relnamespace NOT IN (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname IN ('pg_catalog', 'information_schema', 'ebr', 'pg_toast'))"
+						  "   AND NOT ebr._is_editioned('pg_class'::regclass, c.oid)"
+						  " ORDER BY c.oid", 0))
+	{
+		Oid			oid = stroid((char *) lfirst(lc));
+		char	   *dep = editioned_dependency_for(RelationRelationId, oid, schema);
+
+		if (dep != NULL)
+			return psprintf("%s depends on %s", S(describe(RelationRelationId, oid)), dep);
+	}
+	foreach(lc, ebr_qlist("SELECT p.oid::text FROM pg_catalog.pg_proc p"
+						  " WHERE p.pronamespace NOT IN (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname IN ('pg_catalog', 'information_schema', 'ebr', 'pg_toast'))"
+						  "   AND NOT ebr._is_editioned('pg_proc'::regclass, p.oid)"
+						  " ORDER BY p.oid", 0))
+	{
+		Oid			oid = stroid((char *) lfirst(lc));
+		char	   *dep = editioned_dependency_for(ProcedureRelationId, oid, schema);
+
+		if (dep != NULL)
+			return psprintf("%s depends on %s", S(describe(ProcedureRelationId, oid)), dep);
+	}
+	return NULL;
 }
 
 /* -------------------------------------------------------------------------------------------
@@ -840,6 +881,37 @@ ebr_reown_in_layer(Oid classid, Oid src, const char *target_layer)
 	ebr_restore_internal(prev);
 }
 
+/* Column privileges live in pg_attribute.attacl, independently of the
+ * relation's relacl.  Copy them even when the relation has no object ACL. */
+static void
+copy_column_acl(Oid from, Oid to, const char *target, const char *from_owner, const char *to_owner)
+{
+	ListCell   *lc;
+
+	/* Remove the target's explicit column grants first, so a source column
+	 * with no attacl also clears grants left on the target column. */
+	foreach(lc, ebr_qlist("SELECT DISTINCT format('REVOKE ALL (%I) ON %s FROM %s', a.attname, $1,"
+						  "  CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(x.grantee::regrole::text) END)"
+						  " FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL aclexplode(a.attacl) x"
+						  " WHERE a.attrelid = $2::oid AND a.attnum > 0 AND NOT a.attisdropped"
+						  "   AND x.grantee <> $3::oid",
+						  3, target, oidstr(to), to_owner))
+		ebr_exec((char *) lfirst(lc), 0);
+
+	/* Grant only columns which exist on the target as well. */
+	foreach(lc, ebr_qlist("SELECT DISTINCT format('GRANT %s (%I) ON %s TO %s%s', x.privilege_type, a.attname, $1,"
+						  "  CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(x.grantee::regrole::text) END,"
+						  "  CASE WHEN x.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END)"
+						  " FROM pg_catalog.pg_attribute a CROSS JOIN LATERAL aclexplode(a.attacl) x"
+						  " WHERE a.attrelid = $2::oid AND a.attnum > 0 AND NOT a.attisdropped"
+						  "   AND x.grantee <> $3::oid"
+						  "   AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute ta"
+						  "               WHERE ta.attrelid = $4::oid AND ta.attname = a.attname"
+						  "                 AND ta.attnum > 0 AND NOT ta.attisdropped)",
+						  4, target, oidstr(from), from_owner, oidstr(to)))
+		ebr_exec((char *) lfirst(lc), 0);
+}
+
 /* Make the grants on p_to match the grants on p_from (owners' own entries excluded). */
 static void
 copy_acl(Oid classid, Oid from, Oid to)
@@ -850,19 +922,22 @@ copy_acl(Oid classid, Oid from, Oid to)
 	char	   *to_owner = oidstr(owner_of(classid, to));
 	ListCell   *lc;
 
-	if (from_acl == NULL)
-		return;
-	ebr_exec(psprintf("REVOKE ALL ON %s FROM PUBLIC", S(target)), 0);
-	foreach(lc, ebr_qlist("SELECT DISTINCT format('REVOKE ALL ON %s FROM %I', $1, x.grantee::regrole::text)"
-						  " FROM aclexplode($2::aclitem[]) x WHERE x.grantee <> $3::oid AND x.grantee <> 0",
-						  3, target, acl_of(classid, to), to_owner))
-		ebr_exec((char *) lfirst(lc), 0);
-	foreach(lc, ebr_qlist("SELECT format('GRANT %s ON %s TO %s%s', x.privilege_type, $1,"
-						  "  CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(x.grantee::regrole::text) END,"
-						  "  CASE WHEN x.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END)"
-						  " FROM aclexplode($2::aclitem[]) x WHERE x.grantee <> $3::oid",
-						  3, target, from_acl, from_owner))
-		ebr_exec((char *) lfirst(lc), 0);
+	if (from_acl != NULL)
+	{
+		ebr_exec(psprintf("REVOKE ALL ON %s FROM PUBLIC", S(target)), 0);
+		foreach(lc, ebr_qlist("SELECT DISTINCT format('REVOKE ALL ON %s FROM %I', $1, x.grantee::regrole::text)"
+							  " FROM aclexplode($2::aclitem[]) x WHERE x.grantee <> $3::oid AND x.grantee <> 0",
+							  3, target, acl_of(classid, to), to_owner))
+			ebr_exec((char *) lfirst(lc), 0);
+		foreach(lc, ebr_qlist("SELECT format('GRANT %s ON %s TO %s%s', x.privilege_type, $1,"
+							  "  CASE WHEN x.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(x.grantee::regrole::text) END,"
+							  "  CASE WHEN x.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END)"
+							  " FROM aclexplode($2::aclitem[]) x WHERE x.grantee <> $3::oid",
+							  3, target, from_acl, from_owner))
+			ebr_exec((char *) lfirst(lc), 0);
+	}
+	if (classid == RelationRelationId)
+		copy_column_acl(from, to, target, from_owner, to_owner);
 }
 
 /* -------------------------------------------------------------------------------------------
@@ -1036,6 +1111,22 @@ rebind_dependents(Oid classid, Oid old_oid, Oid new_oid)
 							   "  ORDER BY c.i LIMIT 1)", 4, t[0], chain_arg, t[2], t[3]))
 				(void) DirectFunctionCall3(ebr_rebind_trigger_sql, Int32GetDatum(atoi(t[0])),
 										   CStringGetTextDatum(new_ed), CStringGetTextDatum(old_ed));
+		}
+
+		/* Crossedition triggers are not inherited like regular triggers.  If
+		 * their own edition (or a descendant) gets a new function version,
+		 * rebind the physical trigger in place instead of copying it into an
+		 * ancestor's edition. */
+		foreach(lc, ebr_qrows("SELECT tv.version_id::text, tv.edition_name"
+							  " FROM ebr.trigger_version tv JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
+							  " WHERE tg.tgfoid = $1::oid AND tv.kind <> 'regular' AND NOT tv.nonexistent",
+							  1, oidstr(old_oid)))
+		{
+			char	  **t = (char **) lfirst(lc);
+
+			if (t[1] != NULL && ebr_list_has(below, t[1]))
+				(void) DirectFunctionCall3(ebr_rebind_trigger_sql, Int32GetDatum(atoi(t[0])),
+										   CStringGetTextDatum(t[1]), CStringGetTextDatum(old_ed));
 		}
 	}
 }

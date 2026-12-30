@@ -660,7 +660,7 @@ ebr_lint(PG_FUNCTION_ARGS)
 	InitMaterializedSRF(fcinfo, 0);
 	foreach(lc, ebr_qrows("WITH ed AS ("
 						  "  SELECT DISTINCT owner, object_name FROM ebr.objects_ae"
-						  "  WHERE object_type NOT IN ('TRIGGER', 'NON-EXISTENT')),"
+						  "  WHERE edition_name IS NOT NULL AND object_type NOT IN ('TRIGGER', 'NON-EXISTENT')),"
 						  " code AS ("
 						  "  SELECT p.oid, p.oid::regprocedure::text AS object, p.prosrc, p.proconfig"
 						  "  FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace JOIN pg_catalog.pg_language l ON l.oid = p.prolang"

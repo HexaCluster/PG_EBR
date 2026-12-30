@@ -812,13 +812,54 @@ ebr_drop_edition_impl(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+/* Clean up retired leaf editions conservatively.  Editions with descendants,
+ * effective roots, defaults and the current session's edition are kept: dropping
+ * one of those could change the objects visible to another edition. */
+PG_FUNCTION_INFO_V1(ebr_clean_unusable_editions);
+Datum
+ebr_clean_unusable_editions(PG_FUNCTION_ARGS)
+{
+	char	   *saved_path = pstrdup(namespace_search_path ? namespace_search_path : "");
+	char	   *current = ebr_current_edition();
+	char	   *prev_int = ebr_save_internal();
+	ListCell   *lc;
+
+	if (current == NULL)
+		current = pstrdup("");
+	PG_TRY();
+	{
+		SetConfigOption("search_path", "pg_catalog, pg_temp", PGC_SUSET, PGC_S_SESSION);
+		foreach(lc, ebr_qlist("SELECT edition_name FROM ebr.edition WHERE NOT usable ORDER BY edition_name", 0))
+		{
+			char	   *ed = (char *) lfirst(lc);
+			bool		has_child = ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.edition WHERE parent_name = $1)", 1, ed);
+			bool		is_default = strcmp(ed, ebr_default_edition()) == 0 ||
+				ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.role_default WHERE edition_name = $1)", 1, ed);
+
+			if (ebr_is_effective_root(ed) || has_child || is_default || strcmp(ed, current) == 0)
+			{
+				ereport(NOTICE, (errmsg_internal("pg_ebr: keeping unusable edition %s because it is a root, has descendants, is default, or is in use", ed)));
+				continue;
+			}
+			(void) DirectFunctionCall2(ebr_drop_edition_impl, CStringGetTextDatum(ed), BoolGetDatum(true));
+		}
+	}
+	PG_FINALLY();
+	{
+		ebr_restore_internal(prev_int);
+		SetConfigOption("search_path", saved_path, PGC_SUSET, PGC_S_SESSION);
+	}
+	PG_END_TRY();
+	PG_RETURN_VOID();
+}
+
 /* CREATE / DROP ANY EDITION and ALTER DATABASE: EXECUTE on every administrative procedure. */
 PG_FUNCTION_INFO_V1(ebr_grant_admin);
 Datum
 ebr_grant_admin(PG_FUNCTION_ARGS)
 {
 	ebr_exec(psprintf("GRANT EXECUTE ON PROCEDURE ebr.create_edition(text, text), ebr.drop_edition(text, boolean), "
-					   "ebr._drop_edition(text, boolean), ebr.enable_editions(name, text[], boolean), "
+					   "ebr._drop_edition(text, boolean), ebr.clean_unusable_editions(), ebr.enable_editions(name, text[], boolean), "
 					   "ebr.set_default_edition(text, name), ebr.grant_use(text, name), ebr.revoke_use(text, name) TO %s",
 					   quote_identifier(NAME_ARG_OR_NULL(0))), 0);
 	PG_RETURN_VOID();

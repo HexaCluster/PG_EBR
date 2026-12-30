@@ -1,0 +1,149 @@
+-- Lot 1: routine dependencies, column ACLs, and crossedition trigger contexts.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+-- A SQL-standard routine can depend on an object that is about to become
+-- editioned without any relation depending on it.
+CREATE SCHEMA app;
+CREATE SCHEMA
+CREATE SCHEMA other;
+CREATE SCHEMA
+CREATE FUNCTION app.f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+CREATE FUNCTION
+CREATE FUNCTION other.g() RETURNS int LANGUAGE sql RETURN app.f();
+CREATE FUNCTION
+SELECT ebr_test.err($$CALL ebr.enable_editions('app')$$, '42P17', 'enable refuses a shared routine dependency', 'depends on');
+                                                                                      err                                                                                      
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: enable refuses a shared routine dependency [42P17] cannot enable editions for schema "app": function other.g() depends on function app.f() | Oracle equivalent: ORA-38819
+(1 row)
+
+CALL ebr.enable_editions('app', force => true);
+CALL
+-- Column privileges are copied when a view is covered in a child edition.
+CREATE SCHEMA acl;
+CREATE SCHEMA
+CALL ebr.enable_editions('acl');
+CALL
+CALL ebr.set_edition('ora$base', 'acl');
+CALL
+CREATE VIEW acl.v AS SELECT 1 AS a, 2 AS b;
+CREATE VIEW
+GRANT SELECT (a) ON acl.v TO regress_ebr_app;
+GRANT
+SELECT ebr_test.eq(
+  (SELECT relacl IS NULL FROM pg_class WHERE oid = 'acl.v'::regclass),
+  true, 'column ACL fixture has no object ACL');
+                    eq                    
+------------------------------------------
+ ok: column ACL fixture has no object ACL
+(1 row)
+
+CALL ebr.create_edition('acl_v2');
+CALL
+CALL ebr.set_edition('acl_v2', 'acl');
+CALL
+CREATE OR REPLACE VIEW v AS SELECT 1 AS a, 2 AS b;
+CREATE VIEW
+SELECT ebr_test.eq(
+  has_column_privilege('regress_ebr_app', '"acl$acl_v2".v', 'a', 'SELECT'),
+  true, 'column SELECT privilege is copied to the child view');
+                           eq                            
+---------------------------------------------------------
+ ok: column SELECT privilege is copied to the child view
+(1 row)
+
+SELECT ebr_test.eq(
+  has_column_privilege('regress_ebr_app', '"acl$acl_v2".v', 'b', 'SELECT'),
+  false, 'unprivileged column remains unprivileged');
+                      eq                      
+----------------------------------------------
+ ok: unprivileged column remains unprivileged
+(1 row)
+
+-- A function already used by a crossedition trigger cannot later be reused
+-- by a regular trigger in another context.
+CREATE SCHEMA trig;
+CREATE SCHEMA
+CALL ebr.enable_editions('trig');
+CALL
+CALL ebr.set_edition('ora$base', 'trig');
+CALL
+CREATE TABLE trig.t(id int);
+CREATE TABLE
+CREATE FUNCTION trig.shared_fn() RETURNS trigger LANGUAGE plpgsql
+AS $$ BEGIN RETURN NEW; END $$;
+CREATE FUNCTION
+CALL ebr.create_edition('trig_v2');
+CALL
+CALL ebr.set_edition('trig_v2', 'trig');
+CALL
+CALL ebr.create_crossedition_trigger('forward',
+  $$CREATE TRIGGER xf BEFORE INSERT ON trig.t FOR EACH ROW EXECUTE FUNCTION trig.shared_fn()$$);
+CALL
+CALL ebr.set_edition('ora$base', 'trig');
+CALL
+SELECT ebr_test.err($$CREATE TRIGGER regular_x BEFORE INSERT ON trig.t FOR EACH ROW EXECUTE FUNCTION trig.shared_fn()$$,
+  '42710', 'regular trigger cannot reuse a crossedition function', 'another context');
+                                                                        err                                                                         
+----------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: regular trigger cannot reuse a crossedition function [42710] crossedition trigger function trig.shared_fn() is already used in another context
+(1 row)
+
+CREATE FUNCTION trig.regular_fn() RETURNS trigger LANGUAGE plpgsql
+AS $$ BEGIN RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE TRIGGER regular_y BEFORE INSERT ON trig.t FOR EACH ROW EXECUTE FUNCTION trig.regular_fn();
+CREATE TRIGGER
+CALL ebr.set_edition('trig_v2', 'trig');
+CALL
+SELECT ebr_test.err($stmt$CALL ebr.create_crossedition_trigger('forward',
+  'CREATE TRIGGER xf2 BEFORE INSERT ON trig.t FOR EACH ROW EXECUTE FUNCTION trig.regular_fn()')$stmt$,
+  '42710', 'crossedition trigger cannot reuse a regular function', 'another context');
+                                                                         err                                                                         
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: crossedition trigger cannot reuse a regular function [42710] crossedition trigger function trig.regular_fn() is already used in another context
+(1 row)
+
+CALL ebr.set_edition('ora$base', 'trig');
+CALL
+-- Creating a new function version in the trigger's own edition must rebind
+-- the crossedition trigger in place, rather than leaving it on the ancestor.
+CREATE SCHEMA rebind;
+CREATE SCHEMA
+CALL ebr.enable_editions('rebind');
+CALL
+CALL ebr.set_edition('ora$base', 'rebind');
+CALL
+CREATE TABLE rebind.t(id int);
+CREATE TABLE
+CREATE TABLE rebind.log(msg text);
+CREATE TABLE
+CREATE FUNCTION rebind.fn() RETURNS trigger LANGUAGE plpgsql
+AS $$ BEGIN INSERT INTO rebind.log VALUES ('root'); RETURN NEW; END $$;
+CREATE FUNCTION
+CALL ebr.create_edition('rebind_v2');
+CALL
+CALL ebr.set_edition('rebind_v2', 'rebind');
+CALL
+CALL ebr.create_crossedition_trigger('forward',
+  $$CREATE TRIGGER xf BEFORE INSERT ON rebind.t FOR EACH ROW EXECUTE FUNCTION rebind.fn()$$);
+CALL
+CREATE OR REPLACE FUNCTION fn() RETURNS trigger LANGUAGE plpgsql
+AS $$ BEGIN INSERT INTO rebind.log VALUES ('v2'); RETURN NEW; END $$;
+CREATE FUNCTION
+CALL ebr.set_edition('ora$base', 'rebind');
+CALL
+INSERT INTO rebind.t VALUES (1);
+INSERT 0 1
+SELECT ebr_test.eq(
+  (SELECT string_agg(msg, ',' ORDER BY msg) FROM rebind.log),
+  'v2', 'crossedition trigger follows the new function version');
+                            eq                             
+-----------------------------------------------------------
+ ok: crossedition trigger follows the new function version
+(1 row)
+
+RESET search_path;
+RESET

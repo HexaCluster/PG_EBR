@@ -74,8 +74,13 @@ LANGUAGE c SECURITY DEFINER AS 'MODULE_PATHNAME', 'ebr_drop_edition';
 CREATE PROCEDURE ebr._drop_edition(p_edition text, p_cascade boolean)
 LANGUAGE c SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'ebr_drop_edition_impl';
 
+-- Drop only retired leaf editions.  Descendants and effective roots are kept
+-- so cleanup cannot change the objects visible to another edition.
+CREATE PROCEDURE ebr.clean_unusable_editions()
+LANGUAGE c SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS 'MODULE_PATHNAME', 'ebr_clean_unusable_editions';
+
 REVOKE EXECUTE ON PROCEDURE ebr.create_edition(text, text), ebr.drop_edition(text, boolean),
-    ebr._drop_edition(text, boolean), ebr.enable_editions(name, text[], boolean), ebr.set_default_edition(text, name),
+    ebr._drop_edition(text, boolean), ebr.clean_unusable_editions(), ebr.enable_editions(name, text[], boolean), ebr.set_default_edition(text, name),
     ebr.grant_use(text, name), ebr.revoke_use(text, name) FROM PUBLIC;
 
 -- Oracle's CREATE ANY EDITION / DROP ANY EDITION / ALTER DATABASE: EXECUTE on every

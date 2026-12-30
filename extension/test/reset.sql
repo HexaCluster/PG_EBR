@@ -24,8 +24,8 @@ DROP TABLE IF EXISTS pg_temp.ebr_test_schema_cleanup;
 CREATE TEMP TABLE ebr_test_schema_cleanup (nspname name PRIMARY KEY);
 INSERT INTO ebr_test_schema_cleanup
 SELECT nspname FROM pg_catalog.pg_namespace
-WHERE nspname IN ('hr', 'sales', 'other', 'ebr_test', 'ebr_app', 'app')
-   OR (strpos(nspname, '$') > 0 AND split_part(nspname, '$', 1) IN ('hr', 'sales', 'other', 'ebr_test', 'ebr_app', 'app'));
+WHERE nspname IN ('hr', 'sales', 'other', 'ebr_test', 'ebr_app', 'app', 'clean', 'unrelated', 'acl', 'trig', 'rebind', 'leafdb', 'protdb')
+   OR (strpos(nspname, '$') > 0 AND split_part(nspname, '$', 1) IN ('hr', 'sales', 'other', 'ebr_test', 'ebr_app', 'app', 'clean', 'unrelated', 'acl', 'trig', 'rebind', 'leafdb', 'protdb'));
 DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pg_ebr') THEN
