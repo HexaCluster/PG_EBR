@@ -40,12 +40,18 @@ CREATE POLICY owner_insert ON ebr.editioning_view FOR INSERT WITH CHECK (ebr._re
 CREATE POLICY owner_update ON ebr.editioning_view FOR UPDATE USING (ebr._registry_write_trusted() AND ebr._owns_relation(view_oid)) WITH CHECK (ebr._registry_write_trusted() AND ebr._owns_relation(view_oid));
 CREATE POLICY owner_delete ON ebr.editioning_view FOR DELETE USING ((ebr._registry_write_trusted() AND ebr._owns_relation(view_oid)) OR ebr._relation_gone(view_oid));
 
+ALTER TABLE ebr.noneditionable ENABLE ROW LEVEL SECURITY;
+CREATE POLICY read_all ON ebr.noneditionable FOR SELECT USING (true);
+CREATE POLICY creator_insert ON ebr.noneditionable FOR INSERT WITH CHECK (ebr._registry_write_trusted() AND ebr._can_create_in(schema_name));
+CREATE POLICY creator_delete ON ebr.noneditionable FOR DELETE USING ((ebr._registry_write_trusted() AND ebr._can_create_in(schema_name)) OR ebr._schema_gone(schema_name));
+
 -- A dropped base schema is unregistered by whoever dropped it.
 ALTER TABLE ebr.enabled_schema ENABLE ROW LEVEL SECURITY;
 CREATE POLICY read_all ON ebr.enabled_schema FOR SELECT USING (true);
 CREATE POLICY gone_delete ON ebr.enabled_schema FOR DELETE USING (ebr._schema_gone(schema_name));
 
 GRANT INSERT, UPDATE, DELETE ON ebr.trigger_version, ebr.nonexistent, ebr.editioning_view TO PUBLIC;
+GRANT INSERT, DELETE ON ebr.noneditionable TO PUBLIC;
 GRANT DELETE ON ebr.enabled_schema TO PUBLIC;
 
 -- These entry points are implementation details, not SQL API.  Their C callers

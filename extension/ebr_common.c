@@ -359,7 +359,11 @@ static const char *const private_names[] = {
 	"ebr._ev_done",
 	"ebr._last_version",
 	"ebr.crossedition_kind",
-	"ebr._drop_markers"
+	"ebr._drop_markers",
+	"ebr._noneditionable",
+	"ebr._ne_done",
+	"ebr._trigger_follows",
+	"ebr._trigger_precedes"
 };
 #define EBR_PRIVATE_COUNT ((int) (sizeof(private_names) / sizeof(private_names[0])))
 static char *private_values[EBR_PRIVATE_COUNT];

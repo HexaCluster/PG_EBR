@@ -209,6 +209,25 @@ editionable_has(const char *schema, const char *type)
 					 2, schema, type);
 }
 
+typedef struct Identity
+{
+	const char *cls;
+	char	   *name;
+	char	   *args;
+} Identity;
+
+/* NONEDITIONABLE (R-09, D-033): registered by name in the base schema. */
+bool
+ebr_is_noneditionable(const char *schema, const char *cls, const char *name, const char *args)
+{
+	if (schema == NULL || cls == NULL || name == NULL)
+		return false;
+	return ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.noneditionable WHERE schema_name = $1::name AND object_class = $2"
+					 " AND object_name = $3::name AND argtypes = $4 AND table_name = '')", 4, schema, cls, name, args ? args : "");
+}
+
+static Identity identity(Oid classid, Oid objid);
+
 /* Array types count as their element type; the row type of a relation counts as the relation. */
 bool
 ebr_is_editioned(Oid classid, Oid objid)
@@ -244,9 +263,23 @@ ebr_is_editioned(Oid classid, Oid objid)
 	if (kind == NULL || !(strcmp(kind, "view") == 0 || strcmp(kind, "function") == 0 || strcmp(kind, "procedure") == 0 ||
 						  strcmp(kind, "aggregate") == 0 || strcmp(kind, "type") == 0))
 		return false;
-	if (!ebr_layer_info(ebr_obj_namespace(classid, objid), &schema, &edition))
-		return false;
-	return editionable_has(schema, kind_type(kind));
+	{
+		char	   *nsp = ebr_obj_namespace(classid, objid);
+
+		if (!ebr_layer_info(nsp, &schema, &edition))
+			return false;
+		if (!editionable_has(schema, kind_type(kind)))
+			return false;
+		/* a NONEDITIONABLE object lives in the base schema */
+		if (strcmp(nsp, schema) == 0)
+		{
+			Identity	id = identity(classid, objid);
+
+			if (ebr_is_noneditionable(schema, id.cls, id.name, id.args))
+				return false;
+		}
+		return true;
+	}
 }
 
 /* -------------------------------------------------------------------------------------------
@@ -442,13 +475,6 @@ visible_version(const char *schema, const char *cls, const char *name, const cha
 	}
 	return false;
 }
-
-typedef struct Identity
-{
-	const char *cls;
-	char	   *name;
-	char	   *args;
-} Identity;
 
 static Identity
 identity(Oid classid, Oid objid)
@@ -1658,4 +1684,41 @@ const char *
 ebr_kind_type(const char *kind)
 {
 	return kind_type(kind);
+}
+
+/*
+ * ALTER FUNCTION | PROCEDURE | VIEW | TYPE name EDITIONABLE | NONEDITIONABLE (R-09). Allowed only
+ * while the object's schema is not enabled for editions (E02); ORA-38825 afterwards.
+ */
+PG_FUNCTION_INFO_V1(ebr_alter_editionable);
+Datum
+ebr_alter_editionable(PG_FUNCTION_ARGS)
+{
+	char	   *kind = TEXT_ARG_OR_NULL(0);
+	char	   *name = TEXT_ARG_OR_NULL(1);
+	bool		editionable = !PG_ARGISNULL(2) && PG_GETARG_BOOL(2);
+	Oid			classid;
+	Oid			objid;
+	char	   *nsp;
+	char	   *schema;
+	char	   *edition;
+	Identity	id;
+
+	resolve(kind, name, &classid, &objid);
+	nsp = ebr_obj_namespace(classid, objid);
+	if (ebr_layer_info(nsp, &schema, &edition))
+		ebr_raise("55000", "ORA-38825", NULL,
+				  "the EDITIONABLE property of %s %s cannot be altered: schema %s is enabled for editions", S(kind), S(name), schema);
+	check_object_command_owner(classid, objid);
+	id = identity(classid, objid);
+	ebr_registry_write_on();
+	if (editionable)
+		ebr_qexec("DELETE FROM ebr.noneditionable WHERE schema_name = $1::name AND object_class = $2 AND object_name = $3::name"
+				  " AND argtypes = $4 AND table_name = ''", 4, nsp, id.cls, id.name, id.args);
+	else
+		ebr_qexec("INSERT INTO ebr.noneditionable (schema_name, object_class, object_kind, object_name, argtypes)"
+				  " VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING", 5, nsp, id.cls,
+				  upper_ascii(ebr_obj_kind(classid, objid)), id.name, id.args);
+	ebr_registry_write_off();
+	PG_RETURN_VOID();
 }

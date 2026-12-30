@@ -13,6 +13,11 @@ CREATE FUNCTION gone() RETURNS text LANGUAGE sql AS $$ SELECT 'gone base' $$;
 CREATE VIEW dir AS SELECT id, phone, f() AS tag FROM emp;
 CREATE FUNCTION audit_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log_ VALUES ('audit ' || NEW.id); RETURN NEW; END $$;
 CREATE TRIGGER audit AFTER INSERT ON emp_ FOR EACH ROW EXECUTE FUNCTION audit_fn();
+-- an ordered trigger: name order would fire it first, FOLLOWS puts it after audit (R-26)
+CREATE FUNCTION mark_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log_ VALUES ('mark ' || NEW.id); RETURN NEW; END $$;
+CALL ebr.create_trigger($$CREATE TRIGGER aaa_mark AFTER INSERT ON emp_ FOR EACH ROW EXECUTE FUNCTION mark_fn()$$, follows => 'audit');
+-- a NONEDITIONABLE function: one object for every edition (R-09)
+CALL ebr.create_noneditionable($$CREATE FUNCTION shared_f() RETURNS text LANGUAGE sql AS 'SELECT ''shared'''$$);
 INSERT INTO emp VALUES (1, '011.44.1'), (2, '515.1');
 CALL ebr.create_edition('v2');
 CALL ebr.set_edition('v2');

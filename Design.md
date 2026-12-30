@@ -149,6 +149,12 @@ Physical names encode Oracle's firing order (D-015, R-26), because PostgreSQL fi
 4. **Reverse trigger:** fires when the session's edition is the trigger's edition or a descendant (R-25).
 5. **Regular trigger:** fires when this version is the nearest version of its logical trigger in the session's chain and is not dropped there (R-19).
 
+**FOLLOWS / PRECEDES (D-032).** The order is part of the physical name. A version's sort key is its logical name. One that FOLLOWS other triggers gets the greatest of their keys, then `~`, then its name. One that PRECEDES others gets the smallest key, then `!`, then its name. In byte order `~` sorts after the `$` that ends every key, and `!` sorts before it. So `zeta~aaa$v2` fires after `zeta$ora$base` and after every other version of `zeta`, and `rev_a!rev_z$c1` fires before `rev_a$c1`. The rules are Oracle's:
+- FOLLOWS is allowed for regular and forward triggers, PRECEDES for reverse triggers (ORA-25025, ORA-25024);
+- a target must be of the same kind (ORA-25022) and visible in the creating edition (ORA-04080).
+
+Targets in other editions keep the edition order of the table above. A copy made by actualization keeps its key. `ebr.trigger_ordering` lists the pairs, like `DBA_TRIGGER_ORDERING`.
+
 Native `CREATE [OR REPLACE] TRIGGER` creates the version for the current edition. Drop and enable go through `ebr.drop_trigger` and `ebr.set_trigger_enabled`, because the user does not know the physical name. Existing triggers become root-edition versions when a schema is enabled.
 
 ## 7a. The C library
@@ -206,6 +212,20 @@ With `ebr.hooks = off`, the event triggers underneath stay in force as the safet
 
 **Cached plans (L-21 resolved).** When a new version or a marker covers an object, the covered version is recorded. At the end of pg_ebr's processing, PostgreSQL's ordinary invalidation for it is sent. Every backend then re-plans the cached plans that used it (prepared statements, PL/pgSQL), and the re-plan resolves to the new version. The sending is deferred because PostgreSQL refuses new subtransactions while invalidations are pending.
 
+## 7c. NONEDITIONABLE objects (D-033)
+
+`CALL ebr.create_noneditionable($$CREATE ...$$)` runs the statement with a transaction-local marker:
+- a function, procedure, view or type is moved to the base schema and registered in `ebr.noneditionable` by name, so the row survives a dump unchanged;
+- a trigger stays one plain trigger under its own name, with no dispatch condition.
+
+From then on the object is not editioned:
+- `ebr._is_editioned` returns false for it, so the rules for shared objects apply (ORA-38818, PLS-00754);
+- it is left out of `ebr.objects_ae` and listed in `ebr.noneditionable_objects`;
+- it can be dropped or replaced from any edition (schema-qualified);
+- an editioned object may not take its name in any edition (ORA-00955).
+
+`ebr.alter_editionable` changes the flag only while the schema is not enabled for editions. Enabling the schema later honours it (Oracle E02); afterwards it fails with ORA-38825.
+
 ## 8. Crossedition triggers and editioning views
 
 **Crossedition triggers**
@@ -240,7 +260,7 @@ Verified on Oracle Database 23ai Free. "Full": same behaviour. "Emulated": same 
 | R-06 | SESSION_EDITION and CURRENT_EDITION differ only inside crossedition triggers | Full |
 | R-07 | Only code is editioned; tables, indexes, sequences, materialized views are shared | Full (no packages, synonyms, libraries) |
 | R-08 | ENABLE EDITIONS [FOR types] is one-way; refused if shared objects depend on the schema's code, unless FORCE (ORA-38819) | Full |
-| R-09 | Per-object NONEDITIONABLE | Gap (per type only) |
+| R-09 | Per-object NONEDITIONABLE | Full: `ebr.create_noneditionable`, `ebr.alter_editionable` (ORA-38825) |
 | R-10 | Lookup walks from the session edition up to the root, first match wins | Emulated: unqualified names only (L-01) |
 | R-11 | `*_OBJECTS` shows what the edition sees; `*_OBJECTS_AE` shows every edition | Full |
 | R-12 | Actualization on CREATE OR REPLACE, COMPILE, ALTER TRIGGER, GRANT, recompilation | Emulated: implicit forms refused with a hint (L-07) |
@@ -257,7 +277,7 @@ Verified on Oracle Database 23ai Free. "Full": same behaviour. "Emulated": same 
 | R-23 | Crossedition triggers only on tables (ORA-42306) | Full |
 | R-24 | Crossedition triggers are not inherited | Full |
 | R-25 | Forward triggers fire for DML from ancestor editions; reverse from own and descendant editions | Full |
-| R-26 | Order: regular, forward nearest first, reverse own edition up to root; FOLLOWS / PRECEDES | Emulated: order by name; no FOLLOWS / PRECEDES (L-06) |
+| R-26 | Order: regular, forward nearest first, reverse own edition up to root; FOLLOWS / PRECEDES | Full: order encoded in physical names (D-032), Oracle's refusals |
 | R-27 | Crossedition bodies resolve names in their own edition | Full |
 | R-28 | DML from a crossedition body fires only descendant forward or ancestor reverse triggers | Full |
 | R-29 | Applying a forward trigger fires only that trigger | Full |
@@ -338,6 +358,9 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | D-028 | Row triggers on editioning views: on the base table behind a C wrapper, firing only for DML through the view |
 | D-029 | Editioning logic ported from PL/pgSQL to C in four stages; suite byte-identical at each stage |
 | D-030 | Fixed SPI queries keep a prepared plan per call site; dynamic statements are not cached |
+| D-031 | CI runs the full suite and dump / restore for every pull request; pull requests must target `main` |
+| D-032 | FOLLOWS / PRECEDES encoded as sort keys in physical trigger names |
+| D-033 | NONEDITIONABLE objects registered by name, kept in the base schema, treated as non-editioned |
 
 ## 12. Limitations
 
@@ -348,11 +371,11 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | L-03 | Oracle-only statements are procedures | See section 3 |
 | L-04 | A dropped type reports "is only a shell"; markers fail when used, not when parsed | None needed |
 | L-05 | Row triggers on editioning views cannot have `WHEN` conditions, be constraint triggers or use transition tables | Test the condition inside the trigger function |
-| L-06 | No FOLLOWS / PRECEDES | Name triggers in the order they must fire |
+| L-06 | FOLLOWS / PRECEDES are fixed when the following trigger is created; a target redefined later with another order in a child edition does not move the follower | Redefine the follower in that edition too |
 | L-07 | With `ebr.hooks = off`, ALTER / COMMENT on an inherited object are refused, and GRANT changes the parent's version | Keep the hooks on, or `CALL ebr.actualize(...)` first |
 | L-08 | Routines can be overloaded: a new signature adds an overload | `ebr.drop_object` the old signature in the new edition |
 | L-09 | No packages, synonyms, libraries | Package members become functions |
-| L-10 | No per-object NONEDITIONABLE; no evaluation editions | Opt a type out with `types => ...` |
+| L-10 | No evaluation editions for materialized views or virtual columns; a NONEDITIONABLE object is replaced from a child edition only with its schema-qualified name | Qualify the name with the base schema |
 | L-11 | Dropping a column used by old-edition views needs CASCADE | Retire the old edition first |
 | L-12 | Dependents are rebound eagerly; failures become INVALID at once | Redefine them in the edition |
 | L-13 | Edition names are lower case | None |

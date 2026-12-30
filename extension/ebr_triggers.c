@@ -267,6 +267,66 @@ check_crossedition_function_context(Oid function, const char *edition, const cha
 				  "crossedition trigger function %s is already used in another context", function_identity(function));
 }
 
+/*
+ * FOLLOWS / PRECEDES (R-26, D-032). PostgreSQL fires triggers of one timing in name order, and
+ * pg_ebr owns the physical names, so the order is encoded in them: the sort key of a trigger is
+ * its logical name; a trigger that FOLLOWS others gets the greatest of their keys + "~" + its
+ * name, one that PRECEDES others the smallest + "!" + its name. "~" sorts after and "!" before
+ * the "$" that ends every key in a physical name. The requested ordering comes from
+ * ebr.create_trigger / ebr.create_crossedition_trigger through two transaction-local settings.
+ */
+typedef struct Ordering
+{
+	char	   *key;			/* NULL: no ordering, the key is the logical name */
+	const char *type;			/* FOLLOWS or PRECEDES */
+	List	   *refs;
+} Ordering;
+
+static Ordering
+trigger_ordering(const char *table, const char *logical, const char *edition, const char *kind)
+{
+	const char *f = ebr_private_get("ebr._trigger_follows");
+	const char *p = ebr_private_get("ebr._trigger_precedes");
+	bool		follows = f != NULL && f[0] != '\0';
+	bool		precedes = p != NULL && p[0] != '\0';
+	Ordering	o = {NULL, NULL, NIL};
+	char	   *chain;
+	char	   *best = NULL;
+	ListCell   *lc;
+
+	if (!follows && !precedes)
+		return o;
+	if (follows && precedes)
+		ebr_raise("42601", NULL, NULL, "a trigger cannot have both FOLLOWS and PRECEDES");
+	if (precedes && !streq(kind, "reverse"))
+		ebr_raise("42601", "ORA-25025", "PRECEDES applies to reverse crossedition triggers only.", "cannot specify PRECEDES clause");
+	if (follows && streq(kind, "reverse"))
+		ebr_raise("42601", "ORA-25024", "Use PRECEDES to order reverse crossedition triggers.",
+				  "cannot specify FOLLOWS for a REVERSE CROSSEDITION trigger");
+	o.type = follows ? "FOLLOWS" : "PRECEDES";
+	chain = ebr_array_arg(ebr_chain(edition));
+	foreach(lc, ebr_path_entries(follows ? f : p))
+	{
+		char	   *target = ebr_path_ident((char *) lfirst(lc));
+		char	  **t = ebr_qrow("SELECT t.kind, coalesce(t.order_key, t.trigger_name::text), t.nonexistent::text"
+								 " FROM ebr.trigger_version t"
+								 " JOIN unnest(" EBR_SPLIT("$3") ") WITH ORDINALITY c(ed, i) ON c.ed = t.edition_name"
+								 " WHERE t.table_oid = $1::oid::regclass AND t.trigger_name = $2::name"
+								 " ORDER BY c.i LIMIT 1", 3, table, target, chain);
+
+		if (t == NULL || streq(t[2], "true"))
+			ebr_raise("42704", "ORA-04080", NULL, "trigger \"%s\" does not exist in edition %s", target, edition);
+		if (!streq(t[0], kind))
+			ebr_raise("42809", "ORA-25022", "FOLLOWS and PRECEDES must name a trigger of the same kind (regular, forward or reverse).",
+					  "cannot reference a trigger of a different type: %s is %s, %s is %s", target, t[0], logical, kind);
+		if (best == NULL || (follows ? strcmp(t[1], best) > 0 : strcmp(t[1], best) < 0))
+			best = t[1];
+		o.refs = lappend(o.refs, target);
+	}
+	o.key = psprintf("%s%s%s", best, follows ? "~" : "!", logical);
+	return o;
+}
+
 /* Make physical trigger p_trigger the p_kind version of its logical trigger in p_edition. */
 static char *
 version_trigger(Oid trigger, const char *edition, const char *kind, bool replace, const char *logical_arg)
@@ -282,6 +342,7 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 	char	   *id;
 	char	   *def;
 	char	   *table;
+	Ordering	ord;
 
 	if (t == NULL)
 		elog(ERROR, "pg_ebr: trigger %u not found", trigger);
@@ -318,12 +379,16 @@ version_trigger(Oid trigger, const char *edition, const char *kind, bool replace
 		ebr_exec(psprintf("DROP TRIGGER %s ON %s", qi(existing[1]), table), 0);
 		ebr_restore_internal(prev);
 	}
-	physical = physical_trigger_name(logical, edition, kind);
-	id = ebr_qtext("INSERT INTO ebr.trigger_version (table_oid, schema_name, table_name, trigger_name, edition_name, kind, physical_name)"
-				   " VALUES ($1::oid::regclass, $2, $3, $4, $5, $6, $7)"
+	ord = trigger_ordering(tgrelid, logical, edition, kind);
+	physical = physical_trigger_name(ord.key ? ord.key : logical, edition, kind);
+	id = ebr_qtext("INSERT INTO ebr.trigger_version (table_oid, schema_name, table_name, trigger_name, edition_name, kind, physical_name,"
+				   "  order_key, ordering, referenced)"
+				   " VALUES ($1::oid::regclass, $2, $3, $4, $5, $6, $7, $8, $9, " EBR_SPLIT("$10") "::name[])"
 				   " ON CONFLICT (table_oid, trigger_name, edition_name)"
-				   " DO UPDATE SET kind = excluded.kind, physical_name = excluded.physical_name, nonexistent = false, ev_view_name = NULL"
-				   " RETURNING version_id", 7, tgrelid, nspname, relname, logical, edition, kind, physical);
+				   " DO UPDATE SET kind = excluded.kind, physical_name = excluded.physical_name, nonexistent = false, ev_view_name = NULL,"
+				   "  order_key = excluded.order_key, ordering = excluded.ordering, referenced = excluded.referenced"
+				   " RETURNING version_id", 10, tgrelid, nspname, relname, logical, edition, kind, physical,
+				   ord.key, ord.type, ord.refs ? ebr_array_arg(ord.refs) : NULL);
 	def = versioned_triggerdef(trigger, physical, id);
 	internal_on();
 	ebr_exec(psprintf("DROP TRIGGER %s ON %s", qi(tgname), table), 0);
@@ -392,7 +457,8 @@ rebind_trigger(const char *version, const char *edition, const char *render_edit
 {
 	char	   *prev = ebr_save_internal();
 	char	  **v = ebr_qrow("SELECT version_id::text, edition_name, physical_name, trigger_name, schema_name, table_name,"
-							 " table_oid::oid::text, trigger_oid::text, ev_view_name::text, kind FROM ebr.trigger_version WHERE version_id = $1::integer",
+							 " table_oid::oid::text, trigger_oid::text, ev_view_name::text, kind, order_key, ordering, referenced::text"
+							 " FROM ebr.trigger_version WHERE version_id = $1::integer",
 							 1, version);
 	char	   *prev_path;
 	char	   *id;
@@ -419,12 +485,15 @@ rebind_trigger(const char *version, const char *edition, const char *render_edit
 	}
 	else
 	{
-		physical = physical_trigger_name(v[3], edition, kind);
-		id = ebr_qtext("INSERT INTO ebr.trigger_version (table_oid, schema_name, table_name, trigger_name, edition_name, kind, physical_name, ev_view_name)"
-					   " VALUES ($1::oid::regclass, $2, $3, $4, $5, $6, $7, $8::name)"
+		/* the copy keeps its FOLLOWS ordering */
+		physical = physical_trigger_name(v[10] ? v[10] : v[3], edition, kind);
+		id = ebr_qtext("INSERT INTO ebr.trigger_version (table_oid, schema_name, table_name, trigger_name, edition_name, kind, physical_name, ev_view_name,"
+					   "  order_key, ordering, referenced)"
+					   " VALUES ($1::oid::regclass, $2, $3, $4, $5, $6, $7, $8::name, $9, $10, $11::name[])"
 					   " ON CONFLICT (table_oid, trigger_name, edition_name)"
-					   " DO UPDATE SET kind = excluded.kind, physical_name = excluded.physical_name, nonexistent = false, ev_view_name = excluded.ev_view_name"
-					   " RETURNING version_id", 8, v[6], v[4], v[5], v[3], edition, kind, physical, ev_name);
+					   " DO UPDATE SET kind = excluded.kind, physical_name = excluded.physical_name, nonexistent = false, ev_view_name = excluded.ev_view_name,"
+					   "  order_key = excluded.order_key, ordering = excluded.ordering, referenced = excluded.referenced"
+					   " RETURNING version_id", 11, v[6], v[4], v[5], v[3], edition, kind, physical, ev_name, v[10], v[11], v[12]);
 	}
 	def = versioned_triggerdef((Oid) strtoul(S(v[7]), NULL, 10), physical, id);
 	ebr_pop_path(prev_path);
@@ -592,6 +661,22 @@ ebr_on_trigger_ddl(PG_FUNCTION_ARGS)
 	bool		replace;
 
 	kind = pstrdup(kind);
+	/* CREATE NONEDITIONABLE TRIGGER (R-09, D-033): one plain trigger for every edition */
+	{
+		const char *ne = ebr_private_get("ebr._noneditionable");
+
+		if (t != NULL && ne != NULL && strcmp(ne, "on") == 0 && streq(tag, "CREATE TRIGGER"))
+		{
+			ebr_registry_write_on();
+			ebr_qexec("INSERT INTO ebr.noneditionable (schema_name, object_class, object_kind, object_name, table_name)"
+					  " SELECT n.nspname, 'trigger', 'TRIGGER', tg.tgname, c.relname"
+					  " FROM pg_trigger tg JOIN pg_class c ON c.oid = tg.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace"
+					  " WHERE tg.oid = $1::oid ON CONFLICT DO NOTHING", 1, oidstr(trigger));
+			ebr_registry_write_off();
+			ebr_set_local("ebr._ne_done", "yes");
+			PG_RETURN_VOID();
+		}
+	}
 	if (t != NULL && (atoi(t[3]) & 64) != 0 &&
 		ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.editioning_view WHERE view_oid = $1::oid::regclass)", 1, t[1]))
 		ebr_raise("42809", "ORA-25001", NULL, "INSTEAD OF triggers cannot be created on an editioning view");
@@ -734,6 +819,8 @@ ebr_after_enable(PG_FUNCTION_ARGS)
 		PG_RETURN_VOID();
 	foreach(lc, ebr_qlist("SELECT tg.oid::text FROM pg_catalog.pg_trigger tg JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid"
 						  " WHERE c.relnamespace = $1::text::regnamespace AND c.relkind IN ('r', 'p', 'f') AND NOT tg.tgisinternal"
+						  "   AND NOT EXISTS (SELECT 1 FROM ebr.noneditionable ne WHERE ne.object_class = 'trigger'"
+						  "                   AND ne.schema_name = $1::name AND ne.table_name = c.relname AND ne.object_name = tg.tgname)"
 						  " ORDER BY tg.oid", 1, schema))
 		(void) version_trigger((Oid) strtoul((char *) lfirst(lc), NULL, 10), root, "regular", false, NULL);
 	PG_RETURN_VOID();
@@ -1046,7 +1133,11 @@ ebr_create_crossedition_trigger(PG_FUNCTION_ARGS)
 		ebr_raise("22023", NULL, NULL, "create_crossedition_trigger expects a CREATE [OR REPLACE] TRIGGER statement");
 	ebr_set_local("ebr.crossedition_kind", dir);
 	ebr_set_local("ebr._last_version", "");
+	ebr_set_local("ebr._trigger_follows", PG_ARGISNULL(3) ? "" : text_to_cstring(PG_GETARG_TEXT_PP(3)));
+	ebr_set_local("ebr._trigger_precedes", PG_ARGISNULL(4) ? "" : text_to_cstring(PG_GETARG_TEXT_PP(4)));
 	ebr_exec(ddl, 0);
+	ebr_set_local("ebr._trigger_follows", "");
+	ebr_set_local("ebr._trigger_precedes", "");
 	ebr_set_local("ebr.crossedition_kind", "");
 	id = (char *) ebr_private_get("ebr._last_version");
 	if (id == NULL || id[0] == '\0')
@@ -1059,6 +1150,32 @@ ebr_create_crossedition_trigger(PG_FUNCTION_ARGS)
 		ebr_exec(psprintf("ALTER TABLE %s DISABLE TRIGGER %s", v[0], qi(v[1])), 0);
 		ebr_restore_internal(prev);
 	}
+	PG_RETURN_VOID();
+}
+
+/* CREATE TRIGGER ... FOLLOWS t, ... for regular editioned triggers (R-26, D-032). */
+PG_FUNCTION_INFO_V1(ebr_create_trigger);
+Datum
+ebr_create_trigger(PG_FUNCTION_ARGS)
+{
+	char	   *ddl = PG_ARGISNULL(0) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	   *follows = PG_ARGISNULL(1) ? "" : text_to_cstring(PG_GETARG_TEXT_PP(1));
+	char	   *precedes = PG_ARGISNULL(2) ? "" : text_to_cstring(PG_GETARG_TEXT_PP(2));
+	const char *id;
+
+	if (ddl == NULL || !ebr_qbool("SELECT $1 ~* $2", 2, ddl, RE_CREATE_TRIGGER))
+		ebr_raise("22023", NULL, NULL, "create_trigger expects a CREATE [OR REPLACE] TRIGGER statement");
+	ebr_set_local("ebr.crossedition_kind", "");
+	ebr_set_local("ebr._last_version", "");
+	ebr_set_local("ebr._trigger_follows", follows);
+	ebr_set_local("ebr._trigger_precedes", precedes);
+	ebr_exec(ddl, 0);
+	ebr_set_local("ebr._trigger_follows", "");
+	ebr_set_local("ebr._trigger_precedes", "");
+	id = (char *) ebr_private_get("ebr._last_version");
+	if ((follows[0] != '\0' || precedes[0] != '\0') && (id == NULL || id[0] == '\0'))
+		ebr_raise("42809", NULL, "Create it on a table of a schema enabled for editions with editioned triggers.",
+				  "FOLLOWS and PRECEDES apply to editioned triggers only");
 	PG_RETURN_VOID();
 }
 

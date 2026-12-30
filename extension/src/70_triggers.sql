@@ -20,6 +20,10 @@ CREATE TABLE ebr.trigger_version (
     trigger_oid   oid,
     nonexistent   boolean NOT NULL DEFAULT false,
     ev_view_name  name,                -- set for row triggers declared on an editioning view (R-21)
+    -- FOLLOWS / PRECEDES (R-26, D-032): the sort key in the physical name and what it refers to
+    order_key     text,
+    ordering      text CHECK (ordering IN ('FOLLOWS', 'PRECEDES')),
+    referenced    name[],
     UNIQUE (table_oid, trigger_name, edition_name)
 );
 CREATE INDEX trigger_version_lookup ON ebr.trigger_version (table_oid, trigger_name);
@@ -116,3 +120,18 @@ LEFT JOIN pg_trigger tg ON tg.oid = tv.trigger_oid
 LEFT JOIN pg_class c ON c.oid = tv.table_oid;
 
 GRANT SELECT ON ebr.triggers_ae TO PUBLIC;
+
+-- USER_TRIGGER_ORDERING across editions.
+CREATE VIEW ebr.trigger_ordering AS
+SELECT tv.schema_name AS owner,
+       coalesce(c.relname, tv.table_name) AS table_name,
+       tv.trigger_name,
+       tv.edition_name,
+       r.ref AS referenced_trigger_name,
+       tv.ordering AS ordering_type
+FROM ebr.trigger_version tv
+CROSS JOIN LATERAL unnest(tv.referenced) AS r(ref)
+LEFT JOIN pg_class c ON c.oid = tv.table_oid
+WHERE NOT tv.nonexistent;
+
+GRANT SELECT ON ebr.trigger_ordering TO PUBLIC;

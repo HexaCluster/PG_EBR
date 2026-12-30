@@ -48,9 +48,14 @@ FROM ebr.editioning_view ev JOIN pg_class c ON c.oid = ev.view_oid JOIN pg_class
 
 GRANT SELECT ON ebr.editioning_views_ae TO PUBLIC;
 
--- CREATE TRIGGER ... FORWARD | REVERSE CROSSEDITION [DISABLE]
-CREATE PROCEDURE ebr.create_crossedition_trigger(p_direction text, p_ddl text, disabled boolean DEFAULT false)
+-- CREATE TRIGGER ... FORWARD | REVERSE CROSSEDITION [DISABLE] [FOLLOWS t, ... | PRECEDES t, ...]
+CREATE PROCEDURE ebr.create_crossedition_trigger(p_direction text, p_ddl text, disabled boolean DEFAULT false,
+                                                 follows text DEFAULT NULL, precedes text DEFAULT NULL)
 LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_create_crossedition_trigger';
+
+-- CREATE TRIGGER ... FOLLOWS t, ... (regular editioned triggers; PRECEDES is refused, ORA-25025)
+CREATE PROCEDURE ebr.create_trigger(p_ddl text, follows text DEFAULT NULL, precedes text DEFAULT NULL)
+LANGUAGE c AS 'MODULE_PATHNAME', 'ebr_create_trigger';
 
 -- Applies a forward crossedition trigger to rows of its table with only that trigger firing.
 -- Implemented in C (pg_ebr.c): it builds its own UPDATE from the registry and the catalogs and

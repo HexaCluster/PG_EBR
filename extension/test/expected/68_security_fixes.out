@@ -117,9 +117,9 @@ SELECT ebr_test.eq(ebr.trigger_fires(-1000000), false, 'negative version ID is s
 (1 row)
 
 SELECT ebr_test.err($$INSERT INTO ebr.trigger_version (version_id, table_oid, schema_name, table_name, trigger_name, edition_name) OVERRIDING SYSTEM VALUE VALUES (-1, 'app.t', 'app', 't', 'negative_id', 'v2')$$, '23514', 'negative identity value rejected');
-                                                                                                                   err                                                                                                                   
------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
- ok: negative identity value rejected [23514] new row for relation "trigger_version" violates check constraint "trigger_version_version_id_check" | Failing row contains (-1, t, app, t, negative_id, v2, regular, null, null, f, null).
+                                                                                                                            err                                                                                                                            
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: negative identity value rejected [23514] new row for relation "trigger_version" violates check constraint "trigger_version_version_id_check" | Failing row contains (-1, t, app, t, negative_id, v2, regular, null, null, f, null, null, null, null).
 (1 row)
 
 DELETE FROM ebr.trigger_version WHERE version_id = 2147483647;
