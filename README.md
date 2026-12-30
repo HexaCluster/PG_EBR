@@ -187,6 +187,7 @@ test session options; this is a test-only safeguard, not an extension setting.
 | `80` | Applying a crossedition trigger declared `UPDATE OF` columns, or that does not fire on `UPDATE` |
 | `81` | Applying in batches: skipped rows do not stop it, any orderable key type |
 | `scripts/test_dump_restore.sh` | `pg_dump` then `pg_restore` into a new database; the restored database must behave identically |
+| `scripts/test_pg_upgrade.sh` | `pg_upgrade` from one PostgreSQL version to another; the upgraded database must behave identically. Run by hand: it needs both versions installed |
 
 A result becomes an expected output only after review, through `scripts/accept.sh <test>`.  The script can promote reviewed changed or new outputs, but refuses raw failures, connection errors and incomplete pg_regress runs.
 
@@ -220,6 +221,16 @@ PGOPTIONS='-c ebr.internal=on' pg_restore --single-transaction -d newdb mydb.dum
 PGOPTIONS='-c ebr.internal=on' psql -d newdb -c 'CALL ebr.after_restore()'
 ```
 
+### pg_upgrade
+
+`pg_upgrade` keeps the registry, but not the OIDs of triggers and functions. Install pg_ebr for the new version, have `shared_preload_libraries = 'pg_ebr'` in the new cluster, and after the upgrade, before opening the database to the applications, run in each database that uses pg_ebr:
+
+```sh
+PGOPTIONS='-c ebr.internal=on' psql -d mydb -c 'CALL ebr.after_restore()'
+```
+
+Until then the crossedition triggers do not know their context and dropped objects are not recognized.
+
 ## Uninstall
 
 ```sql
@@ -245,6 +256,6 @@ DROP EXTENSION pg_ebr;          -- keeps the default edition's triggers as plain
 |---|---|
 | `extension/` | `pg_ebr.control`, `Makefile` (PGXS), `pg_ebr.c` (dispatch and hooks), `ebr_common.c/.h` (shared helpers), `ebr_editions.c` (editions and sessions), `ebr_objects.c` (editioned objects and dependents), `ebr_triggers.c` (triggers and editioning views), `ebr_ddl.c` (event triggers, restore, security helpers, tools), `src/*.sql` (assembled into the install script) |
 | `extension/test/` | pg_regress tests (`sql/`, `expected/`), shared test set-up (`reset.sql`), dump / restore scenario (`dump/`) |
-| `scripts/` | `build_and_test.sh`, `accept.sh`, `test_dump_restore.sh` |
+| `scripts/` | `build_and_test.sh`, `accept.sh`, `test_dump_restore.sh`, `test_pg_upgrade.sh` |
 | `bench/` | Benchmarks: trigger dispatch, editioning operations |
 | `Design.md` | Design and implementation notes |

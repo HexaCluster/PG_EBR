@@ -81,7 +81,7 @@ regclass_text(Oid o)
 static bool
 pipeline_off(void)
 {
-	return ebr_in_internal() || !ebr_qbool("SELECT to_regclass('ebr.layer') IS NOT NULL", 0);
+	return IsBinaryUpgrade || ebr_in_internal() || !ebr_qbool("SELECT to_regclass('ebr.layer') IS NOT NULL", 0);
 }
 
 static List *

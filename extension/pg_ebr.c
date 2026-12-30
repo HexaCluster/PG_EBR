@@ -660,6 +660,18 @@ ebr_flush_plan_invalidations(PG_FUNCTION_ARGS)
  * fmgr hook: track crossedition trigger bodies (R-28, D-026)
  * -----------------------------------------------------------------------------------------*/
 
+/*
+ * Can the registry be read? Not while an extension script runs, and not during pg_upgrade: it
+ * creates the extension without its members, then adds them one by one, and restores the schema
+ * without running any trigger.
+ */
+static bool
+registry_available(void)
+{
+	return !IsBinaryUpgrade && IsTransactionState() && !creating_extension &&
+		OidIsValid(get_extension_oid("pg_ebr", true));
+}
+
 static needs_fmgr_hook_type prev_needs_fmgr_hook = NULL;
 static fmgr_hook_type prev_fmgr_hook = NULL;
 
@@ -677,8 +689,7 @@ ebr_needs_fmgr_hook(Oid fn)
 {
 	if (prev_needs_fmgr_hook && prev_needs_fmgr_hook(fn))
 		return true;
-	if (!IsTransactionState() || creating_extension ||
-		!OidIsValid(get_extension_oid("pg_ebr", true)))
+	if (!registry_available())
 		return false;
 	/* A registry invalidation may have unloaded the cache since the previous
 	 * call.  Load it here rather than failing open and losing the context,
@@ -697,8 +708,7 @@ ebr_fmgr_hook(FmgrHookEventType event, FmgrInfo *flinfo, Datum *private)
 	if (event == FHET_START)
 	{
 		*private = Int32GetDatum(0);
-		if (IsTransactionState() && !creating_extension && !cache_loading && cache_spi_depth == 0 &&
-			OidIsValid(get_extension_oid("pg_ebr", true)))
+		if (!cache_loading && cache_spi_depth == 0 && registry_available())
 		{
 			ensure_cache();
 			i = xfunc_index(flinfo->fn_oid);
@@ -980,7 +990,7 @@ ebr_ExecutorStart(QueryDesc *qd, int eflags)
 				RTEPermissionInfo *pi = list_nth_node(RTEPermissionInfo, ps->permInfos, rte->perminfoindex - 1);
 
 				if ((pi->requiredPerms & (ACL_INSERT | ACL_UPDATE | ACL_DELETE)) != 0 &&
-					OidIsValid(get_extension_oid("pg_ebr", true)) && !creating_extension)
+					registry_available())
 				{
 					int			i;
 
@@ -1256,10 +1266,9 @@ static bool hooks_enabled = true;
 static bool
 hooks_active(void)
 {
-	/* never while an extension script runs (pg_ebr's own install or update included) */
-	if (!hooks_enabled || !IsTransactionState() || creating_extension)
-		return false;
-	if (!OidIsValid(get_extension_oid("pg_ebr", true)))
+	/* never while an extension script runs (pg_ebr's own install or update included) or in
+	 * pg_upgrade */
+	if (!hooks_enabled || !registry_available())
 		return false;
 	/* pg_ebr's own DDL is never routed */
 	if (ebr_in_internal())
