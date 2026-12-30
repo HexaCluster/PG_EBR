@@ -185,6 +185,7 @@ test session options; this is a test-only safeguard, not an extension setting.
 | `78` | The session keeps its edition in `SECURITY DEFINER` functions and referential actions |
 | `79` | The dispatch caches the session's edition: cost per row, and every change it must follow |
 | `80` | Applying a crossedition trigger declared `UPDATE OF` columns, or that does not fire on `UPDATE` |
+| `81` | Applying in batches: skipped rows do not stop it, any orderable key type |
 | `scripts/test_dump_restore.sh` | `pg_dump` then `pg_restore` into a new database; the restored database must behave identically |
 
 A result becomes an expected output only after review, through `scripts/accept.sh <test>`.  The script can promote reviewed changed or new outputs, but refuses raw failures, connection errors and incomplete pg_regress runs.

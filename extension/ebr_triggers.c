@@ -1251,7 +1251,7 @@ ebr_apply_crossedition_trigger(PG_FUNCTION_ARGS)
 		n = nulls[1] ? 0 : strtoll(text_to_cstring(DatumGetTextPP(values[1])), NULL, 10);
 		last = nulls[0] ? NULL : MemoryContextStrdup(caller, text_to_cstring(DatumGetTextPP(values[0])));
 		total += n;
-		if (batch == NULL || n <= 0 || last == NULL)
+		if (batch == NULL || last == NULL)
 			break;
 		SPI_commit();
 		EnsurePortalSnapshotExists();

@@ -1,0 +1,75 @@
+-- ebr.apply_crossedition_trigger with batch_size walks the whole table, also when the trigger
+-- skips every row of a batch, and with key types that have no max() aggregate (uuid).
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE TABLE t (id int PRIMARY KEY, a text, b text);
+CREATE TABLE
+INSERT INTO t SELECT g, 'x' FROM generate_series(1, 20) g;
+INSERT 0 20
+CREATE TABLE u (id uuid PRIMARY KEY, a text, b text);
+CREATE TABLE
+INSERT INTO u SELECT md5(g::text)::uuid, 'x' FROM generate_series(1, 20) g;
+INSERT 0 20
+CREATE TABLE k (id text PRIMARY KEY, a text, b text);
+CREATE TABLE
+INSERT INTO k SELECT 'it''s "' || g, 'x' FROM generate_series(1, 20) g;
+INSERT 0 20
+CREATE TABLE empty (id int PRIMARY KEY, b text);
+CREATE TABLE
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+CREATE FUNCTION fwd() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := 'ok'; RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE FUNCTION fwd_skip() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+  IF NEW.id <= 6 OR NEW.id > 17 THEN RETURN NULL; END IF; NEW.b := 'ok'; RETURN NEW; END $$;
+CREATE FUNCTION
+CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER x BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION fwd_skip()$$);
+CALL
+CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER x BEFORE INSERT OR UPDATE ON u FOR EACH ROW EXECUTE FUNCTION fwd()$$);
+CALL
+CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER x BEFORE INSERT OR UPDATE ON k FOR EACH ROW EXECUTE FUNCTION fwd()$$);
+CALL
+CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER x BEFORE INSERT OR UPDATE ON empty FOR EACH ROW EXECUTE FUNCTION fwd()$$);
+CALL
+CALL ebr.apply_crossedition_trigger('t', 'x', batch_size => 3);
+NOTICE:  crossedition trigger x applied to 11 rows of t
+CALL
+SELECT ebr_test.eq((SELECT count(b)::int FROM t), 11, 'batches whose rows are all skipped do not stop the walk');
+                             eq                              
+-------------------------------------------------------------
+ ok: batches whose rows are all skipped do not stop the walk
+(1 row)
+
+CALL ebr.apply_crossedition_trigger('u', 'x', batch_size => 3);
+NOTICE:  crossedition trigger x applied to 20 rows of u
+CALL
+SELECT ebr_test.eq((SELECT count(b)::int FROM u), 20, 'uuid key');
+      eq      
+--------------
+ ok: uuid key
+(1 row)
+
+CALL ebr.apply_crossedition_trigger('k', 'x', batch_size => 1);
+NOTICE:  crossedition trigger x applied to 20 rows of k
+CALL
+SELECT ebr_test.eq((SELECT count(b)::int FROM k), 20, 'text key, one row at a time');
+               eq                
+---------------------------------
+ ok: text key, one row at a time
+(1 row)
+
+CALL ebr.apply_crossedition_trigger('empty', 'x', batch_size => 3);
+NOTICE:  crossedition trigger x applied to 0 rows of empty
+CALL
+RESET search_path;
+RESET

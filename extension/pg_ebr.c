@@ -738,7 +738,8 @@ ebr_fmgr_hook(FmgrHookEventType event, FmgrInfo *flinfo, Datum *private)
  * ebr._apply_forward(version_id, batch_size, after): apply a forward crossedition trigger to the
  * rows of its table (R-29). The UPDATE is built here from the registry and the catalogs, never
  * taken from the caller, and runs with the caller's privileges; apply mode is held in this
- * library only while it runs. Returns {last key, rows}; without batch_size the whole table.
+ * library only while it runs. Returns {last key, rows}: the last key of the batch, NULL when there
+ * was no row left, and the rows updated. Without batch_size the whole table is updated.
  */
 PG_FUNCTION_INFO_V1(ebr_apply_forward);
 
@@ -855,12 +856,14 @@ ebr_apply_forward(PG_FUNCTION_ARGS)
 		ebr_safe_path_end(path_level);
 	}
 	if (batch > 0)
-		sql = psprintf("WITH b AS (SELECT %s AS k FROM %s WHERE %s ORDER BY 1 LIMIT %d), "
-					   "u AS (UPDATE %s t SET %s FROM b WHERE t.%s = b.k RETURNING t.%s AS k) "
-					   "SELECT pg_catalog.max(k)::text, pg_catalog.count(*)::text FROM u",
+		/* The last key comes from the batch, not from the updated rows: the trigger, or a
+		 * concurrent DELETE, can skip some of them, even all. It is NULL when no row is left. */
+		sql = psprintf("WITH b AS MATERIALIZED (SELECT %s AS k FROM %s WHERE %s ORDER BY 1 LIMIT %d), "
+					   "u AS (UPDATE %s t SET %s FROM b WHERE t.%s = b.k RETURNING 1) "
+					   "SELECT (SELECT k::text FROM b ORDER BY k DESC LIMIT 1), (SELECT pg_catalog.count(*) FROM u)::text",
 					   quote_identifier(pk), rel,
 					   after ? psprintf("%s > %s::%s", quote_identifier(pk), quote_literal_cstr(after), pktype) : "true",
-					   batch, rel, set.data, quote_identifier(pk), quote_identifier(pk));
+					   batch, rel, set.data, quote_identifier(pk));
 	else
 		sql = psprintf("WITH u AS (UPDATE %s t SET %s RETURNING 1) SELECT NULL::text, pg_catalog.count(*)::text FROM u",
 					   rel, set.data);
