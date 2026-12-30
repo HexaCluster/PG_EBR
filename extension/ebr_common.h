@@ -108,6 +108,7 @@ extern Oid	ebr_find_in_layer(const char *layer, const char *cls, const char *nam
 extern bool ebr_is_marker(Oid classid, Oid objid);
 extern bool ebr_is_dropped_marker(Oid classid, Oid objid);
 extern void ebr_reown_in_layer(Oid classid, Oid src, const char *target_layer);
+extern void ebr_check_object_command_owner(Oid classid, Oid objid);
 extern bool ebr_visible_version(const char *schema, const char *cls, const char *name, const char *args,
 								List *editions, Oid *objid, char **edition);
 extern void ebr_identity(Oid classid, Oid objid, const char **cls, char **name, char **args);

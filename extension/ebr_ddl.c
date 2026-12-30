@@ -487,7 +487,7 @@ ebr_on_ddl_end(PG_FUNCTION_ARGS)
 			(void) DirectFunctionCall1(ebr_check_noneditioned, ObjectIdGetDatum(objid));
 		else if (streq(kind, "view") && !ebr_is_editioned(classid, objid))
 			(void) DirectFunctionCall1(ebr_check_noneditioned, ObjectIdGetDatum(objid));	/* R-17: ORA-38818 */
-		else if ((streq(kind, "function") || streq(kind, "procedure")) && !ebr_is_editioned(classid, objid))
+		else if ((streq(kind, "function") || streq(kind, "procedure") || streq(kind, "aggregate")) && !ebr_is_editioned(classid, objid))
 			(void) DirectFunctionCall1(ebr_check_noneditioned_proc, ObjectIdGetDatum(objid));	/* R-17: PLS-00754 */
 		if (nsp == NULL)
 			continue;
@@ -519,7 +519,7 @@ ebr_on_ddl_end(PG_FUNCTION_ARGS)
 				relocate(classid, objid, kind, schema);
 			if (streq(kind, "view"))
 				(void) DirectFunctionCall1(ebr_check_noneditioned, ObjectIdGetDatum(objid));
-			else if (streq(kind, "function") || streq(kind, "procedure"))
+			else if (streq(kind, "function") || streq(kind, "procedure") || streq(kind, "aggregate"))
 				(void) DirectFunctionCall1(ebr_check_noneditioned_proc, ObjectIdGetDatum(objid));
 			ebr_set_local("ebr._ne_done", "yes");
 			continue;
@@ -1005,6 +1005,9 @@ ebr_actualize_if_inherited(PG_FUNCTION_ARGS)
 	target = ebr_layer_of(schema, cur);
 	if (streq(nsp, target) || !ebr_list_has(chain_tail(cur), edition))
 		PG_RETURN_BOOL(false);
+	/* The native statement runs after this hook and may already have lost its owner check on the
+	 * inherited object.  Check before creating the copy, not after it has changed ownership. */
+	ebr_check_object_command_owner(classid, objid);
 	ebr_exec(ebr_definition_sql(classid, objid, target, edition, false), 0);
 	ebr_reown_in_layer(classid, objid, target);
 	PG_RETURN_BOOL(true);

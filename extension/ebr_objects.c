@@ -11,6 +11,7 @@
 #include "catalog/pg_collation.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_proc.h"
+#include "catalog/pg_range.h"
 #include "catalog/pg_trigger.h"
 #include "catalog/pg_type.h"
 #include "catalog/namespace.h"
@@ -28,6 +29,7 @@
 #include "utils/acl.h"
 #include "utils/lsyscache.h"
 #include "utils/regproc.h"
+#include "utils/ruleutils.h"
 #include "utils/syscache.h"
 #include "utils/tuplestore.h"
 
@@ -632,6 +634,17 @@ add_marker(const char *schema, const char *edition, Oid classid, Oid objid, cons
  * Rendering definitions (actualization, re-binding dependents)
  * -----------------------------------------------------------------------------------------*/
 
+/* Range options take a function name, not a regprocedure with an argument list. */
+static char *
+range_option_function(Oid funcid)
+{
+	List	   *names;
+	List	   *args;
+
+	format_procedure_parts(funcid, &names, &args, false);
+	return quote_qualified_identifier((char *) linitial(names), (char *) lsecond(names));
+}
+
 /* CREATE [OR REPLACE] statement re-creating (classid, objid) in schema target, rendered as
  * seen from edition render_edition. */
 static char *
@@ -713,6 +726,48 @@ definition_sql(Oid classid, Oid objid, const char *target, const char *render_ed
 			sql = ebr_qtext("SELECT format('CREATE TYPE %I.%I AS ENUM (%s)', $1::name, $2::name,"
 							" string_agg(quote_literal(enumlabel), ', ' ORDER BY enumsortorder))"
 							" FROM pg_catalog.pg_enum WHERE enumtypid = $3::oid", 3, target, typname, oidstr(objid));
+		else if (typtype == TYPTYPE_RANGE)
+		{
+			HeapTuple	rangetup = SearchSysCache1(RANGETYPE, ObjectIdGetDatum(objid));
+			Form_pg_range range;
+			StringInfoData buf;
+
+			if (!HeapTupleIsValid(rangetup))
+				elog(ERROR, "pg_ebr: range type %u not found", objid);
+			range = (Form_pg_range) GETSTRUCT(rangetup);
+			if (OidIsValid(range->rngcanonical))
+			{
+				/* A canonical function takes the range type itself and requires a shell type.
+				 * Actualizing that safely needs a separate shell/function pipeline; do not emit
+				 * a definition that PostgreSQL cannot execute. */
+				ReleaseSysCache(rangetup);
+				ebr_raise("0A000", NULL, "Recreate the range without a canonical function first.",
+						  "actualizing range type %s with a canonical function is not supported",
+						  format_type_be(objid));
+			}
+			initStringInfo(&buf);
+			appendStringInfo(&buf, "CREATE TYPE %s.%s AS RANGE (SUBTYPE = %s",
+							 qi(target), qi(typname), format_type_with_typemod(range->rngsubtype, -1));
+			{
+				char	   *multiname = ebr_qtext("SELECT typname::text FROM pg_catalog.pg_type WHERE oid = $1::oid",
+												 1, oidstr(range->rngmultitypid));
+
+				if (multiname == NULL)
+					elog(ERROR, "pg_ebr: multirange type %u not found", range->rngmultitypid);
+				appendStringInfo(&buf, ", MULTIRANGE_TYPE_NAME = %s.%s", qi(target), qi(multiname));
+			}
+			if (OidIsValid(range->rngcollation))
+				appendStringInfo(&buf, ", COLLATION = %s", generate_collation_name(range->rngcollation));
+			if (OidIsValid(range->rngsubopc))
+				appendStringInfo(&buf, ", SUBTYPE_OPCLASS = %s", generate_opclass_name(range->rngsubopc));
+			if (OidIsValid(range->rngcanonical))
+				appendStringInfo(&buf, ", CANONICAL = %s", range_option_function(range->rngcanonical));
+			if (OidIsValid(range->rngsubdiff))
+				appendStringInfo(&buf, ", SUBTYPE_DIFF = %s", range_option_function(range->rngsubdiff));
+			appendStringInfoChar(&buf, ')');
+			sql = buf.data;
+			ReleaseSysCache(rangetup);
+		}
 		else if (typtype == TYPTYPE_DOMAIN)
 		{
 			char	  **t = ebr_qrow("SELECT t.typname, t.typbasetype::text, t.typtypmod::text,"
@@ -916,10 +971,9 @@ owner_of(Oid classid, Oid objid)
  * created by whoever triggered the actualization -- an ALTER / COMMENT / GRANT may come from a DBA
  * or another role, not from the object's owner. The copy must keep the owner of the covered
  * version: otherwise a SECURITY DEFINER function is silently re-owned and starts running with the
- * actualizing role's rights. Only attempt it when the actualizing role is a superuser or a member
- * of that owner role (otherwise ALTER ... OWNER would fail and abort the statement), leaving the
- * copy as-is in the rare case it is not -- never worse than before. Run under the internal marker
- * so the ownership change is not itself routed by the event triggers.
+ * actualizing role's rights.  The actualizing role must be a superuser or a member of that owner
+ * role; otherwise fail the statement instead of leaving a caller-owned copy.  Run under the
+ * internal marker so the ownership change is not itself routed by the event triggers.
  */
 void
 ebr_reown_in_layer(Oid classid, Oid src, const char *target_layer)
@@ -936,7 +990,8 @@ ebr_reown_in_layer(Oid classid, Oid src, const char *target_layer)
 	if (!OidIsValid(newoid) || owner_of(classid, newoid) == owner)
 		return;
 	if (!superuser() && !is_member_of_role(GetUserId(), owner))
-		return;
+		ebr_raise("42501", "ORA-01031", NULL,
+				  "permission denied to preserve the owner of %s", S(describe(classid, src)));
 	target = acl_target(classid, newoid);
 	if (target == NULL)
 		return;
@@ -1449,12 +1504,11 @@ ebr_resolve_sql(PG_FUNCTION_ARGS)
 	PG_RETURN_DATUM(row_result(fcinfo, values));
 }
 
-/* Public actualize/drop_object commands cross the internal pipeline.  Native
- * DDL permission checks do not cover the inherited-marker path, so require
- * ownership of the source object before doing anything.  Hooks use
- * ebr_actualize_if_inherited directly and retain their native DDL checks. */
-static void
-check_object_command_owner(Oid classid, Oid objid)
+/* Public actualize/drop_object commands and implicit hook actualization cross the internal
+ * pipeline.  Native DDL permission checks do not cover the inherited-marker path, so require
+ * ownership of the source object before doing anything. */
+void
+ebr_check_object_command_owner(Oid classid, Oid objid)
 {
 	Oid			owner = owner_of(classid, objid);
 
@@ -1478,7 +1532,7 @@ object_command(const char *kind, const char *name, bool drop)
 	nsp = ebr_obj_namespace(classid, objid);
 	if (!ebr_layer_info(nsp, &schema, &edition) || !ebr_is_editioned(classid, objid))
 		ebr_raise("55000", NULL, NULL, "%s %s is not an editioned object", S(kind), S(name));
-	check_object_command_owner(classid, objid);
+	ebr_check_object_command_owner(classid, objid);
 	target = ebr_layer_of(schema, cur);
 	if (!drop)
 	{
@@ -1756,7 +1810,7 @@ ebr_alter_editionable(PG_FUNCTION_ARGS)
 	if (ebr_layer_info(nsp, &schema, &edition))
 		ebr_raise("55000", "ORA-38825", NULL,
 				  "the EDITIONABLE property of %s %s cannot be altered: schema %s is enabled for editions", S(kind), S(name), schema);
-	check_object_command_owner(classid, objid);
+	ebr_check_object_command_owner(classid, objid);
 	id = identity(classid, objid);
 	ebr_registry_write_on();
 	if (editionable)

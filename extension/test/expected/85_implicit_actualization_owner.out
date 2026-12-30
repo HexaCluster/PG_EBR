@@ -1,0 +1,90 @@
+-- Implicit actualization must preserve the source owner and must not let a
+-- non-owner turn an inherited SECURITY DEFINER function into their own copy.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA app AUTHORIZATION regress_ebr_dev;
+CREATE SCHEMA
+GRANT USAGE, CREATE ON SCHEMA app TO regress_ebr_app;
+GRANT
+CALL ebr.enable_editions('app');
+CALL
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.grant_use('v2', 'regress_ebr_dev');
+CALL
+CALL ebr.grant_use('v2', 'regress_ebr_app');
+CALL
+SET ROLE regress_ebr_dev;
+SET
+CALL ebr.set_edition('ora$base', 'app');
+CALL
+CREATE FUNCTION secdef() RETURNS int LANGUAGE sql SECURITY DEFINER AS $$ SELECT 42 $$;
+CREATE FUNCTION
+REVOKE ALL ON FUNCTION secdef() FROM PUBLIC;
+REVOKE
+REVOKE ALL ON FUNCTION secdef() FROM regress_ebr_app;
+REVOKE
+RESET ROLE;
+RESET
+SET ROLE regress_ebr_app;
+SET
+CALL ebr.set_edition('v2', 'app');
+CALL
+SELECT ebr_test.err($$COMMENT ON FUNCTION app.secdef() IS 'attack'$$, '42501',
+  'non-owner COMMENT cannot actualize', 'permission denied');
+                                                             err                                                             
+-----------------------------------------------------------------------------------------------------------------------------
+ ok: non-owner COMMENT cannot actualize [42501] permission denied to change function secdef() | Oracle equivalent: ORA-01031
+(1 row)
+
+SELECT ebr_test.err($$ALTER FUNCTION app.secdef() SET search_path = pg_catalog$$, '42501',
+  'non-owner ALTER cannot actualize', 'permission denied');
+                                                            err                                                            
+---------------------------------------------------------------------------------------------------------------------------
+ ok: non-owner ALTER cannot actualize [42501] permission denied to change function secdef() | Oracle equivalent: ORA-01031
+(1 row)
+
+SELECT ebr_test.err($$GRANT EXECUTE ON FUNCTION secdef() TO regress_ebr_app$$, '42501',
+  'non-owner GRANT cannot actualize', 'permission denied');
+                                                            err                                                            
+---------------------------------------------------------------------------------------------------------------------------
+ ok: non-owner GRANT cannot actualize [42501] permission denied to change function secdef() | Oracle equivalent: ORA-01031
+(1 row)
+
+SELECT ebr_test.eq(to_regprocedure('app$v2.secdef()') IS NULL, true,
+  'denied implicit actualization leaves no copy');
+                        eq                        
+--------------------------------------------------
+ ok: denied implicit actualization leaves no copy
+(1 row)
+
+RESET ROLE;
+RESET
+-- The owner can actualize, and the copy retains both owner and revoked ACL.
+SET ROLE regress_ebr_dev;
+SET
+CALL ebr.set_edition('v2', 'app');
+CALL
+COMMENT ON FUNCTION secdef() IS 'owner actualization';
+COMMENT
+RESET ROLE;
+RESET
+SELECT ebr_test.eq((SELECT pg_get_userbyid(proowner) FROM pg_catalog.pg_proc
+  WHERE oid = 'app$v2.secdef()'::regprocedure), 'regress_ebr_dev',
+  'actualized copy preserves source owner');
+                     eq                     
+--------------------------------------------
+ ok: actualized copy preserves source owner
+(1 row)
+
+SELECT ebr_test.eq(has_function_privilege('regress_ebr_app', 'app$v2.secdef()', 'EXECUTE'), false,
+  'actualized copy preserves revoked EXECUTE');
+                      eq                       
+-----------------------------------------------
+ ok: actualized copy preserves revoked EXECUTE
+(1 row)
+
+RESET search_path;
+RESET

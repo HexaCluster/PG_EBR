@@ -1,0 +1,91 @@
+-- Edition selection and explicit layer references must not execute an object from an
+-- inconsistent edition.  Ancestor layers remain readable for Oracle-style inheritance.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA app;
+CREATE SCHEMA
+GRANT USAGE ON SCHEMA app TO regress_ebr_app;
+GRANT
+CALL ebr.enable_editions('app');
+CALL
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.create_edition('v3');
+CALL
+CALL ebr.grant_use('v2', 'regress_ebr_app');
+CALL
+CALL ebr.grant_use('v3', 'regress_ebr_app');
+CALL
+CALL ebr.set_edition('ora$base', 'app');
+CALL
+CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'f base' $$;
+CREATE FUNCTION
+CALL ebr.set_edition('v2');
+CALL
+CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'f v2' $$;
+CREATE FUNCTION
+CALL ebr.set_edition('v3');
+CALL
+CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'f v3' $$;
+CREATE FUNCTION
+CALL ebr.set_edition('ora$base');
+CALL
+-- Two authorized layers from different branches of the lookup chain are ambiguous.
+SET search_path = app$v2, app$v3, app, public;
+SET
+SELECT ebr_test.err($$SELECT ebr.current_edition()$$, '42501',
+  'authorized mixed edition path is refused', 'outside edition');
+                                                                                   err                                                                                    
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: authorized mixed edition path is refused [42501] search_path layer app$v3 belongs to edition v3, outside edition v2 and its ancestors | Oracle equivalent: ORA-38802
+(1 row)
+
+RESET search_path;
+RESET
+-- If only the descendant is authorized, an ancestor before it must not shadow it.
+CALL ebr.revoke_use('v2', 'regress_ebr_app');
+CALL
+SET ROLE regress_ebr_app;
+SET
+SET search_path = app$v2, app$v3, app, public;
+SET
+SELECT ebr_test.err($$SELECT ebr.current_edition()$$, '42501',
+  'ancestor before selected edition is refused', 'precedes edition');
+                                                                          err                                                                          
+-------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: ancestor before selected edition is refused [42501] search_path layer app$v2 precedes edition v3 and can shadow it | Oracle equivalent: ORA-38802
+(1 row)
+
+RESET search_path;
+RESET
+-- The same ancestor is valid when explicitly named from the descendant edition.
+CALL ebr.set_edition('v3', 'app');
+CALL
+SELECT ebr_test.eq("app$v2".f(), 'f v2', 'explicit ancestor remains readable');
+                   eq                   
+----------------------------------------
+ ok: explicit ancestor remains readable
+(1 row)
+
+RESET ROLE;
+RESET
+-- A descendant layer cannot be named while working in its ancestor edition.
+CALL ebr.set_edition('v2', 'app');
+CALL
+SELECT ebr_test.err($$SELECT "app$v3".f()$$, '42501',
+  'explicit descendant layer is refused', 'cannot access edition');
+                                                           err                                                            
+--------------------------------------------------------------------------------------------------------------------------
+ ok: explicit descendant layer is refused [42501] cannot access edition v3 from edition v2 | Oracle equivalent: ORA-38802
+(1 row)
+
+SELECT ebr_test.eq(f(), 'f v2', 'ordinary lookup still uses the selected edition');
+                         eq                          
+-----------------------------------------------------
+ ok: ordinary lookup still uses the selected edition
+(1 row)
+
+RESET search_path;
+RESET

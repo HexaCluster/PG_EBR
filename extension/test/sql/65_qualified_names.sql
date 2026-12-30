@@ -34,7 +34,7 @@ EXECUTE q;
 CALL ebr.set_edition('ora$base');
 EXECUTE q;
 SELECT ebr_test.eq(hr.f(), 'f base', 'root session: root version');
-SELECT ebr_test.eq("hr$v2".f(), 'f v2', 'an explicit layer name is left alone');
+SELECT ebr_test.err($$SELECT "hr$v2".f()$$, '42501', 'root session: explicit child layer is refused', 'cannot access edition');
 -- a version with another shape cannot be swapped in silently
 CALL ebr.set_edition('v2');
 SELECT ebr_test.err($$SELECT * FROM hr.w$$, '42P17', 'different column shape refused', 'different');

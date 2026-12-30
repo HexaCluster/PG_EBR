@@ -1,0 +1,77 @@
+-- A non-superuser function owner cannot remove the search_path pin that makes
+-- a crossedition trigger execute in its registered edition.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA app AUTHORIZATION regress_ebr_dev;
+CREATE SCHEMA
+CALL ebr.enable_editions('app');
+CALL
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.grant_use('v2', 'regress_ebr_dev');
+CALL
+SET ROLE regress_ebr_dev;
+SET
+CALL ebr.set_edition('ora$base', 'app');
+CALL
+CREATE TABLE t (id int PRIMARY KEY);
+CREATE TABLE
+CREATE TABLE log_ (msg text);
+CREATE TABLE
+CREATE FUNCTION fwd_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO app.log_ VALUES (ebr.current_edition());
+  RETURN NEW;
+END $$;
+CREATE FUNCTION
+CALL ebr.set_edition('v2');
+CALL
+CALL ebr.create_crossedition_trigger('forward',
+  $$CREATE TRIGGER fwd BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION fwd_fn()$$);
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+SELECT ebr_test.err($$ALTER FUNCTION fwd_fn() RESET search_path$$, '55000',
+  'RESET search_path is refused', 'cannot change search_path');
+                                                     err                                                      
+--------------------------------------------------------------------------------------------------------------
+ ok: RESET search_path is refused [55000] cannot change search_path of crossedition trigger function fwd_fn()
+(1 row)
+
+SELECT ebr_test.err($$ALTER FUNCTION fwd_fn() RESET ALL$$, '55000',
+  'RESET ALL is refused', 'cannot change search_path');
+                                                 err                                                  
+------------------------------------------------------------------------------------------------------
+ ok: RESET ALL is refused [55000] cannot change search_path of crossedition trigger function fwd_fn()
+(1 row)
+
+SELECT ebr_test.err($$ALTER FUNCTION fwd_fn() SET search_path = pg_catalog$$, '55000',
+  'SET search_path is refused', 'cannot change search_path');
+                                                    err                                                     
+------------------------------------------------------------------------------------------------------------
+ ok: SET search_path is refused [55000] cannot change search_path of crossedition trigger function fwd_fn()
+(1 row)
+
+SELECT ebr_test.eq((SELECT EXISTS (SELECT 1 FROM unnest(proconfig) AS c
+  WHERE c LIKE 'search_path=%') FROM pg_catalog.pg_proc
+  WHERE oid = 'app.fwd_fn()'::regprocedure), true, 'pin remains installed');
+            eq             
+---------------------------
+ ok: pin remains installed
+(1 row)
+
+-- Root-edition DML still executes the trigger body in v2.
+INSERT INTO t VALUES (1);
+INSERT 0 1
+SELECT ebr_test.eq((SELECT msg FROM log_), 'v2', 'trigger retains its edition after refused changes');
+                          eq                           
+-------------------------------------------------------
+ ok: trigger retains its edition after refused changes
+(1 row)
+
+RESET ROLE;
+RESET
+RESET search_path;
+RESET

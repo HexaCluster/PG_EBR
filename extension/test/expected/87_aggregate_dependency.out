@@ -1,0 +1,40 @@
+-- Aggregates are editionable routines too: a shared aggregate cannot use an
+-- editioned transition function, while a shared aggregate on shared code remains valid.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA app;
+CREATE SCHEMA
+CALL ebr.enable_editions('app');
+CALL
+CREATE FUNCTION app.transition(int, int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT $1 + $2 $$;
+CREATE FUNCTION
+CREATE SCHEMA clean;
+CREATE SCHEMA
+CREATE FUNCTION clean.transition(int, int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT $1 + $2 $$;
+CREATE FUNCTION
+SELECT ebr_test.err($$CREATE AGGREGATE clean.a(int) (
+  SFUNC = app.transition, STYPE = int, INITCOND = '0')$$, '42P17',
+  'shared aggregate cannot depend on editioned transition', 'depends on editioned object');
+                                                                                               err                                                                                                
+--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: shared aggregate cannot depend on editioned transition [42P17] function clean.a(integer) depends on editioned object function app.transition(integer,integer) | Oracle equivalent: PLS-00754
+(1 row)
+
+CREATE AGGREGATE clean.ok(int) (
+  SFUNC = clean.transition, STYPE = int, INITCOND = '0');
+CREATE AGGREGATE
+SELECT ebr_test.eq((SELECT count(*) FROM pg_catalog.pg_proc
+  WHERE oid = 'clean.ok(int)'::regprocedure)::int, 1,
+  'aggregate on shared transition is allowed');
+                      eq                       
+-----------------------------------------------
+ ok: aggregate on shared transition is allowed
+(1 row)
+
+DROP SCHEMA clean CASCADE;
+NOTICE:  drop cascades to 2 other objects
+DROP SCHEMA
+RESET search_path;
+RESET

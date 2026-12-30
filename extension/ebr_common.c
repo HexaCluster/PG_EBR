@@ -829,6 +829,76 @@ raw_path_schemas(void)
 	return out;
 }
 
+static bool
+path_edition_authorized(Oid current, Oid outer, const char *edition)
+{
+	return ebr_can_use_edition(current, edition) ||
+		(outer != current && ebr_can_use_edition(outer, edition));
+}
+
+/* A managed layer outside the selected edition's ancestor chain makes name resolution ambiguous:
+ * PostgreSQL would resolve a later layer before an ancestor of the reported edition.  Refuse that
+ * path instead of allowing the reported edition and the executed object to disagree.  Layers the
+ * role may not use are ignored: PostgreSQL removes them from its effective path and the historical
+ * manual-path fallback to the default edition must keep working.  An ancestor before the selected
+ * layer is also ambiguous when it can shadow the selected edition. */
+static void
+check_path_edition(const char *edition, Oid current, Oid outer)
+{
+	List	   *schemas = raw_path_schemas();
+	List	   *chain;
+	ListCell   *lc;
+	int			index = 0;
+	int			selected = -1;
+
+	/* Find the same first authorized layer as ebr_current_edition(). */
+	foreach(lc, schemas)
+	{
+		char	   *nsp = (char *) lfirst(lc);
+		char	   *schema;
+		char	   *layer_edition;
+
+		if (ebr_layer_info(nsp, &schema, &layer_edition) && layer_edition != NULL &&
+			path_edition_authorized(current, outer, layer_edition))
+		{
+			selected = index;
+			break;
+		}
+		index++;
+	}
+	if (selected < 0)
+		return;
+	chain = ebr_chain(edition);
+	index = 0;
+	foreach(lc, schemas)
+	{
+		char	   *nsp = (char *) lfirst(lc);
+		char	   *schema;
+		char	   *layer_edition;
+		bool		in_chain;
+		bool		authorized;
+
+		if (!ebr_layer_info(nsp, &schema, &layer_edition) || layer_edition == NULL)
+		{
+			index++;
+			continue;
+		}
+		in_chain = ebr_list_has(chain, layer_edition);
+		authorized = path_edition_authorized(current, outer, layer_edition);
+		if (index < selected && in_chain && strcmp(layer_edition, edition) != 0)
+			ebr_raise("42501", "ORA-38802",
+					  "Use ebr.set_edition to build a consistent search_path.",
+					  "search_path layer %s precedes edition %s and can shadow it",
+					  nsp, edition);
+		if (index > selected && !in_chain && authorized)
+			ebr_raise("42501", "ORA-38802",
+					  "Use ebr.set_edition to build a consistent search_path.",
+					  "search_path layer %s belongs to edition %s, outside edition %s and its ancestors",
+					  nsp, layer_edition, edition);
+		index++;
+	}
+}
+
 /*
  * Derived from search_path every time (D-003): the edition of the first layer the session may use.
  * PostgreSQL changes the current user while a SECURITY DEFINER function or a referential action
@@ -852,7 +922,10 @@ ebr_current_edition(void)
 		char	   *ed = (char *) lfirst(lc);
 
 		if (ebr_can_use_edition(current, ed) || (outer != current && ebr_can_use_edition(outer, ed)))
+		{
+			check_path_edition(ed, current, outer);
 			return ed;
+		}
 	}
 	return ebr_default_edition();
 }

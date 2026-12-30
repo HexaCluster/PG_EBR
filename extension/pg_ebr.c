@@ -1670,6 +1670,50 @@ actualize_object_reference(ObjectType objtype, Node *object)
 	actualize_if_inherited(addr.classId, addr.objectId);
 }
 
+static bool
+alter_function_changes_search_path(AlterFunctionStmt *stmt)
+{
+	ListCell   *lc;
+
+	foreach(lc, stmt->actions)
+	{
+		DefElem    *action = (DefElem *) lfirst(lc);
+		VariableSetStmt *set;
+
+		if (action == NULL || strcmp(action->defname, "set") != 0 || action->arg == NULL ||
+			!IsA(action->arg, VariableSetStmt))
+			continue;
+		set = (VariableSetStmt *) action->arg;
+		if (set->kind == VAR_RESET_ALL ||
+			(set->name != NULL && pg_strcasecmp(set->name, "search_path") == 0))
+			return true;
+	}
+	return false;
+}
+
+/* Return the function OID when it is registered for a crossedition trigger. */
+static Oid
+crossedition_function_reference(ObjectType objtype, Node *object)
+{
+	Relation	rel = NULL;
+	ObjectAddress addr;
+
+	if (object == NULL || (objtype != OBJECT_FUNCTION && objtype != OBJECT_PROCEDURE &&
+						   objtype != OBJECT_ROUTINE))
+		return InvalidOid;
+	addr = get_object_address(objtype, object, &rel, AccessShareLock, true);
+	if (rel != NULL)
+		relation_close(rel, NoLock);
+	if (!OidIsValid(addr.objectId))
+		return InvalidOid;
+	if (!ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.trigger_version tv"
+				   " JOIN pg_catalog.pg_trigger tg ON tg.oid = tv.trigger_oid"
+				   " WHERE tg.tgfoid = $1::oid AND tv.kind <> 'regular' AND NOT tv.nonexistent)",
+				   1, psprintf("%u", addr.objectId)))
+		return InvalidOid;
+	return addr.objectId;
+}
+
 static void
 route_grant(GrantStmt *stmt)
 {
@@ -1795,7 +1839,17 @@ ebr_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTre
 			case T_AlterFunctionStmt:
 				{
 					AlterFunctionStmt *s = (AlterFunctionStmt *) parsetree;
+					Oid			function;
 
+					if (alter_function_changes_search_path(s))
+					{
+						function = crossedition_function_reference(s->objtype, (Node *) s->func);
+						if (OidIsValid(function) && !superuser())
+							ebr_raise("55000", NULL,
+									  "Recreate the crossedition trigger to change its edition.",
+									  "cannot change search_path of crossedition trigger function %s",
+									  format_procedure(function));
+					}
 					actualize_object_reference(s->objtype, (Node *) s->func);
 					break;
 				}
@@ -1960,12 +2014,34 @@ visible_version(Oid classid, Oid objid)
 	return visible;
 }
 
+/* Explicit layer names are allowed only inside the current edition's ancestor chain.  Ancestor
+ * layers remain visible for Oracle-style inheritance; descendants and unrelated editions do not. */
+static void
+check_reference_edition(Oid nsp)
+{
+	char	   *nspname = get_namespace_name(nsp);
+	char	   *schema;
+	char	   *edition;
+	char	   *current;
+	List	   *chain;
+
+	if (nspname == NULL || !ebr_layer_info(nspname, &schema, &edition) || edition == NULL)
+		return;
+	current = ebr_current_edition();
+	chain = ebr_chain(current);
+	if (!ebr_list_has(chain, edition))
+		ebr_raise("42501", "ORA-38802",
+				  "Use an unqualified name or switch to that edition with ebr.set_edition.",
+				  "cannot access edition %s from edition %s", edition, current);
+}
+
 static Oid
 swap_function(Oid funcid)
 {
 	Oid			nsp = get_func_namespace(funcid);
 	Oid			vis;
 
+	check_reference_edition(nsp);
 	if (!in_base_schema(nsp))
 		return funcid;
 	vis = visible_version(ProcedureRelationId, funcid);
@@ -2016,7 +2092,10 @@ resolve_query(Query *query)
 		RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
 		Oid			vis;
 
-		if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_VIEW || !in_base_schema(get_rel_namespace(rte->relid)))
+		if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_VIEW)
+			continue;
+		check_reference_edition(get_rel_namespace(rte->relid));
+		if (!in_base_schema(get_rel_namespace(rte->relid)))
 			continue;
 		/*
 		 * The parser locked the relation this reference first resolved to (the root version);

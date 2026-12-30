@@ -109,10 +109,10 @@ SELECT ebr_test.eq(hr.f(), 'f base', 'root session: root version');
  ok: root session: root version
 (1 row)
 
-SELECT ebr_test.eq("hr$v2".f(), 'f v2', 'an explicit layer name is left alone');
-                    eq                    
-------------------------------------------
- ok: an explicit layer name is left alone
+SELECT ebr_test.err($$SELECT "hr$v2".f()$$, '42501', 'root session: explicit child layer is refused', 'cannot access edition');
+                                                                   err                                                                   
+-----------------------------------------------------------------------------------------------------------------------------------------
+ ok: root session: explicit child layer is refused [42501] cannot access edition v2 from edition ora$base | Oracle equivalent: ORA-38802
 (1 row)
 
 -- a version with another shape cannot be swapped in silently
