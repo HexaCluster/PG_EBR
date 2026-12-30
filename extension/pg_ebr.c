@@ -126,7 +126,7 @@ static int *xfunc_ed = NULL;
 #define MAX_XT_DEPTH 64
 static int	xt_depth = 0;
 static char xt_kind[MAX_XT_DEPTH];
-static int	xt_ed[MAX_XT_DEPTH];
+static char xt_edition[MAX_XT_DEPTH][NAMEDATALEN];	/* a name: indexes change when the cache is loaded again */
 
 /* apply mode: the version being applied by ebr._apply_forward(), or -1 */
 static int32 apply_version = -1;
@@ -262,6 +262,10 @@ load_cache(void)
 	loaded = false;
 	gen_relid = get_relname_relid("registry_gen", get_namespace_oid("ebr", false));
 
+	/* As for a catalog, read what is committed now. The active snapshot can be older than the change
+	 * that made this load necessary (REPEATABLE READ, or a statement that waited for a lock): the
+	 * cache would then stay wrong until the next change. */
+	PushActiveSnapshot(GetCatalogSnapshot(gen_relid));
 	path_level = ebr_safe_path_begin();
 	if (SPI_connect() != SPI_OK_CONNECT)
 		elog(ERROR, "pg_ebr: SPI_connect failed");
@@ -419,12 +423,16 @@ load_cache(void)
 
 	SPI_finish();
 	ebr_safe_path_end(path_level);
+	PopActiveSnapshot();
 	loaded = (generation == cache_generation);
 }
 
-/* A registry invalidation can arrive while SPI is loading the cache.  Never
- * consume a partially loaded generation: retry a bounded number of times and
- * fail closed if the registry is changing faster than we can snapshot it. */
+/*
+ * Load the registry if it may have changed. An invalidation can arrive while SPI is loading it:
+ * what was loaded is complete and was committed when the load began, so it is used, as PostgreSQL
+ * does for its own caches, but "loaded" stays false and the next call loads it again. The arrays
+ * are only valid until the next query: look things up again after running one.
+ */
 static void
 ensure_cache(void)
 {
@@ -435,27 +443,23 @@ ensure_cache(void)
 	cache_loading = true;
 	PG_TRY();
 	{
-		for (int attempt = 0; !loaded; attempt++)
-		{
-			if (attempt >= 3)
-				elog(ERROR, "pg_ebr: registry changed repeatedly while loading its cache");
-			load_cache();
-		}
+		load_cache();
 	}
-	PG_CATCH();
+	PG_FINALLY();
 	{
 		cache_loading = false;
-		loaded = false;
-		PG_RE_THROW();
 	}
 	PG_END_TRY();
-	cache_loading = false;
 }
 
 /* The session edition, derived exactly as the PL/pgSQL version does (ebr.current_edition()). */
 static void
 refresh_session(void)
 {
+	uint64		generation;
+	uint64		auth_seen;
+	char	   *volatile edition = NULL;
+
 	/* Called for every row and trigger version: compare what the answer depends on, and ask
 	 * ebr_current_edition() only when it changed. That runs queries, which can run fmgr hooks; the
 	 * depth guard prevents a nested hook from resetting the cache underneath this call. */
@@ -465,50 +469,40 @@ refresh_session(void)
 		sess_path != NULL && namespace_search_path != NULL && strcmp(sess_path, namespace_search_path) == 0)
 		return;
 
-	for (int attempt = 0; attempt < 3; attempt++)
+	/* taken first: a change that arrives from here on makes the next call start again */
+	generation = cache_generation;
+	auth_seen = sess_auth_generation;
+	cache_spi_depth++;
+	PG_TRY();
 	{
-		volatile uint64 generation = cache_generation;
-		uint64		auth_seen = sess_auth_generation;
-		volatile int new_ed = -1;
-
-		cache_spi_depth++;
-		PG_TRY();
-		{
-			new_ed = ed_index(ebr_current_edition());
-		}
-		PG_FINALLY();
-		{
-			cache_spi_depth--;
-		}
-		PG_END_TRY();
-
-		if (!loaded || generation != cache_generation)
-		{
-			ensure_cache();
-			continue;
-		}
-		if (!sess_valid || new_ed != sess_ed || generation != sess_generation)
-		{
-			for (int i = 0; i < n_versions; i++)
-				versions[i].memo = -1;
-			sess_ed = new_ed;
-			sess_generation = generation;
-		}
-		if (sess_path == NULL || strcmp(sess_path, namespace_search_path) != 0)
-		{
-			char	   *copy = MemoryContextStrdup(TopMemoryContext, namespace_search_path);
-
-			if (sess_path != NULL)
-				pfree(sess_path);
-			sess_path = copy;
-		}
-		sess_user = GetUserId();
-		sess_outer_user = GetOuterUserId();
-		sess_auth_seen = auth_seen;
-		sess_valid = true;
-		return;
+		edition = ebr_current_edition();
 	}
-	elog(ERROR, "pg_ebr: session edition changed repeatedly while reading the registry");
+	PG_FINALLY();
+	{
+		cache_spi_depth--;
+	}
+	PG_END_TRY();
+
+	/* no query from here on, so the cache stays the same for the caller */
+	ensure_cache();
+	sess_ed = ed_index(edition);
+	if (sess_ed < 0)
+		elog(ERROR, "pg_ebr: edition %s is not in the registry", edition);
+	for (int i = 0; i < n_versions; i++)
+		versions[i].memo = -1;
+	if (sess_path == NULL || strcmp(sess_path, namespace_search_path) != 0)
+	{
+		char	   *copy = MemoryContextStrdup(TopMemoryContext, namespace_search_path);
+
+		if (sess_path != NULL)
+			pfree(sess_path);
+		sess_path = copy;
+	}
+	sess_user = GetUserId();
+	sess_outer_user = GetOuterUserId();
+	sess_auth_seen = auth_seen;
+	sess_generation = generation;
+	sess_valid = true;
 }
 
 static Oid	dml_via_view(Oid table, const char *ev_name);
@@ -535,7 +529,7 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 	if (xt_depth > 0)
 	{
 		char		kind = xt_kind[xt_depth - 1];
-		int			ctx_ed = xt_ed[xt_depth - 1];
+		int			ctx_ed = ed_index(xt_edition[xt_depth - 1]);
 
 		if (v->kind == 'r' || v->kind != kind || ctx_ed < 0)
 			PG_RETURN_BOOL(false);
@@ -545,14 +539,10 @@ ebr_trigger_fires(PG_FUNCTION_ARGS)
 		PG_RETURN_BOOL(v->edition != ctx_ed && chain_pos(v->edition, ctx_ed) >= 0);
 	}
 
+	/* refresh_session() can load the cache again: the Version found above is not valid any more */
 	refresh_session();
-	/* refresh_session() runs SPI and an invalidation may have reloaded the
-	 * cache.  Never keep a Version pointer across that boundary. */
-	ensure_cache();
 	v = find_version(id);
 	if (v == NULL || v->nonexistent)
-		PG_RETURN_BOOL(false);
-	if (sess_ed < 0)
 		PG_RETURN_BOOL(false);
 	if (v->kind == 'f')			/* R-25 */
 		PG_RETURN_BOOL(v->edition != sess_ed && chain_pos(sess_ed, v->edition) >= 0);
@@ -725,7 +715,7 @@ ebr_fmgr_hook(FmgrHookEventType event, FmgrInfo *flinfo, Datum *private)
 				if (xt_depth >= MAX_XT_DEPTH)
 					elog(ERROR, "pg_ebr: too many nested crossedition trigger calls");
 				xt_kind[xt_depth] = xfunc_kind[i];
-				xt_ed[xt_depth] = xfunc_ed[i];
+				strlcpy(xt_edition[xt_depth], xfunc_ed[i] >= 0 ? ed_names[xfunc_ed[i]] : "", NAMEDATALEN);
 				xt_depth++;
 				*private = Int32GetDatum(1);
 			}
@@ -1019,7 +1009,7 @@ static TupleTableSlot *
 ev_exec_modify_table(PlanState *pstate)
 {
 	EvContext	saved = ev_context;
-	EvTarget   *target = NULL;
+	EvTarget   *volatile target = NULL;
 	TupleTableSlot *slot;
 
 	for (EvStatement *st = ev_statements; st != NULL && target == NULL; st = st->next)
@@ -1914,6 +1904,17 @@ static int	n_base_schemas = -1;
  * next statement rebuilds it. */
 static bool resolve_stale = false;
 
+/* What a REPEATABLE READ transaction read with its own, old, snapshot is not true after it. */
+static void
+snapshot_xact_callback(XactEvent event, void *arg)
+{
+	if (IsolationUsesXactSnapshot())
+	{
+		resolve_stale = true;
+		sess_valid = false;
+	}
+}
+
 static void
 resolve_reset(void)
 {
@@ -2227,4 +2228,5 @@ _PG_init(void)
 	CacheRegisterSyscacheCallback(AUTHOID, auth_inval_callback, (Datum) 0);
 	CacheRegisterSyscacheCallback(AUTHMEMROLEMEM, auth_inval_callback, (Datum) 0);
 	CacheRegisterRelcacheCallback(resolve_inval_relcache, (Datum) 0);
+	RegisterXactCallback(snapshot_xact_callback, NULL);
 }

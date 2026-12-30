@@ -871,6 +871,8 @@ PG_FUNCTION_INFO_V1(ebr_grant_admin);
 Datum
 ebr_grant_admin(PG_FUNCTION_ARGS)
 {
+	if (PG_ARGISNULL(0))
+		ebr_raise("22004", NULL, NULL, "role name must not be null");
 	ebr_exec(psprintf("GRANT EXECUTE ON PROCEDURE ebr.create_edition(text, text), ebr.drop_edition(text, boolean), "
 					   "ebr._drop_edition(text, boolean), ebr.clean_unusable_editions(), ebr.enable_editions(name, text[], boolean), "
 					   "ebr.set_default_edition(text, name), ebr.grant_use(text, name), ebr.revoke_use(text, name) TO %s",

@@ -188,6 +188,12 @@ test session options; this is a test-only safeguard, not an extension setting.
 | `81` | Applying in batches: skipped rows do not stop it, any orderable key type |
 | `82` | Row triggers on editioning views: DML in `WITH` clauses, mixed with direct DML, and deeply nested statements |
 | `83` | An object dropped in an edition, directly or by `CASCADE`, stays invisible there, also for the statements that name it |
+| `84` | Edition selection from `search_path`, and references to layers outside the edition |
+| `85` | Implicit actualization keeps the owner, and is refused to a user who does not own the source |
+| `86` | The `search_path` pinned on a crossedition trigger function cannot be removed |
+| `87` | A shared aggregate cannot use an editioned function |
+| `88` | Actualization of range types, and its refusal for aggregates |
+| `89` | The registry changed by another session during a `REPEATABLE READ` transaction, or while the backend loads its cache |
 | `scripts/test_dump_restore.sh` | `pg_dump` then `pg_restore` into a new database; the restored database must behave identically |
 | `scripts/test_pg_upgrade.sh` | `pg_upgrade` from one PostgreSQL version to another; the upgraded database must behave identically. Run by hand: it needs both versions installed |
 
