@@ -1653,6 +1653,12 @@ static Oid *base_schemas = NULL;
 static int	base_schemas_cap = 0;
 static int	n_base_schemas = -1;
 
+/* Set by the invalidation callbacks. They can run at any point of a statement's analysis (each
+ * lock taken reads the invalidation queue), so they never touch the cache itself: the statement
+ * being analysed keeps a usable cache, looks objects up again instead of trusting it, and the
+ * next statement rebuilds it. */
+static bool resolve_stale = false;
+
 static void
 resolve_reset(void)
 {
@@ -1672,66 +1678,55 @@ resolve_reset(void)
 static void
 resolve_inval_syscache(Datum arg, int cacheid, uint32 hashvalue)
 {
-	resolve_reset();
+	resolve_stale = true;
 }
 
 static void
 resolve_inval_relcache(Datum arg, Oid relid)
 {
-	resolve_reset();
+	resolve_stale = true;
 }
 
+/* Called once per statement, before anything is resolved. */
 static void
 resolve_prepare(void)
 {
 	const char *path = namespace_search_path ? namespace_search_path : "";
+	HASHCTL		ctl;
+	char	   *arr;
+	char	   *tok;
+	char	   *save = NULL;
 
-	for (int attempt = 0; attempt < 3; attempt++)
-	{
-		if (resolve_cache != NULL && resolve_path != NULL &&
-			resolve_user == GetUserId() && strcmp(path, resolve_path) == 0)
-			return;
-		resolve_reset();
-		{
-			HASHCTL		ctl;
-
-			memset(&ctl, 0, sizeof(ctl));
-			ctl.keysize = sizeof(Oid) * 2;
-			ctl.entrysize = sizeof(ResolveEntry);
-			ctl.hcxt = TopMemoryContext;
-			resolve_cache = hash_create("pg_ebr resolve", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-		}
-		resolve_path = MemoryContextStrdup(TopMemoryContext, path);
-		resolve_user = GetUserId();
-		{
-			char	   *arr = spi_value("SELECT array_to_string(ebr._base_schema_oids(), ',')", 0, NULL, NULL);
-			char	   *tok;
-			char	   *save = NULL;
-
-			/* The SPI call can run invalidation callbacks and destroy the
-			 * hash just created.  Rebuild it instead of using a NULL cache. */
-			if (resolve_cache == NULL || resolve_path == NULL)
-				continue;
-			if (base_schemas == NULL)
-			{
-				base_schemas_cap = 64;
-				base_schemas = MemoryContextAlloc(TopMemoryContext, sizeof(Oid) * base_schemas_cap);
-			}
-			n_base_schemas = 0;
-			if (arr != NULL)
-				for (tok = strtok_r(arr, ",", &save); tok != NULL; tok = strtok_r(NULL, ",", &save))
-				{
-					if (n_base_schemas == base_schemas_cap)
-					{
-						base_schemas_cap *= 2;
-						base_schemas = repalloc(base_schemas, sizeof(Oid) * base_schemas_cap);
-					}
-					base_schemas[n_base_schemas++] = (Oid) strtoul(tok, NULL, 10);
-				}
-		}
+	if (!resolve_stale && resolve_cache != NULL && resolve_path != NULL && n_base_schemas >= 0 &&
+		resolve_user == GetUserId() && strcmp(path, resolve_path) == 0)
 		return;
+	resolve_reset();
+	/* cleared before reading: an invalidation that arrives meanwhile sets it again */
+	resolve_stale = false;
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = sizeof(Oid) * 2;
+	ctl.entrysize = sizeof(ResolveEntry);
+	ctl.hcxt = TopMemoryContext;
+	resolve_cache = hash_create("pg_ebr resolve", 64, &ctl, HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	resolve_path = MemoryContextStrdup(TopMemoryContext, path);
+	resolve_user = GetUserId();
+	arr = spi_value("SELECT array_to_string(ebr._base_schema_oids(), ',')", 0, NULL, NULL);
+	if (base_schemas == NULL)
+	{
+		base_schemas_cap = 64;
+		base_schemas = MemoryContextAlloc(TopMemoryContext, sizeof(Oid) * base_schemas_cap);
 	}
-	elog(ERROR, "pg_ebr: resolver changed repeatedly while being prepared");
+	n_base_schemas = 0;
+	if (arr != NULL)
+		for (tok = strtok_r(arr, ",", &save); tok != NULL; tok = strtok_r(NULL, ",", &save))
+		{
+			if (n_base_schemas == base_schemas_cap)
+			{
+				base_schemas = repalloc(base_schemas, sizeof(Oid) * base_schemas_cap * 2);
+				base_schemas_cap *= 2;
+			}
+			base_schemas[n_base_schemas++] = (Oid) strtoul(tok, NULL, 10);
+		}
 }
 
 static bool
@@ -1748,28 +1743,23 @@ static Oid
 visible_version(Oid classid, Oid objid)
 {
 	Oid			key[2] = {classid, objid};
-	bool		found;
 	ResolveEntry *e;
+	Oid			types[2] = {OIDOID, OIDOID};
+	Datum		values[2] = {ObjectIdGetDatum(classid), ObjectIdGetDatum(objid)};
+	char	   *r;
+	Oid			visible;
 
-	if (resolve_cache == NULL)
-		resolve_prepare();
-	e = hash_search(resolve_cache, key, HASH_ENTER, &found);
-
-	if (!found)
+	if (!resolve_stale)
 	{
-		Oid			types[2] = {OIDOID, OIDOID};
-		Datum		values[2] = {ObjectIdGetDatum(classid), ObjectIdGetDatum(objid)};
-		char	   *r;
-
-		e->visible = objid;		/* in case the lookup fails */
-		r = spi_value("SELECT ebr._visible_version_oid($1, $2)", 2, types, values);
-		/* the SPI call may have reset the cache through an invalidation */
-		if (resolve_cache == NULL)
-			return r == NULL ? InvalidOid : (Oid) strtoul(r, NULL, 10);
-		e = hash_search(resolve_cache, key, HASH_ENTER, &found);
-		e->visible = r == NULL ? InvalidOid : (Oid) strtoul(r, NULL, 10);
+		e = hash_search(resolve_cache, key, HASH_FIND, NULL);
+		if (e != NULL)
+			return e->visible;
 	}
-	return e->visible;
+	r = spi_value("SELECT ebr._visible_version_oid($1, $2)", 2, types, values);
+	visible = r == NULL ? InvalidOid : (Oid) strtoul(r, NULL, 10);
+	e = hash_search(resolve_cache, key, HASH_ENTER, NULL);
+	e->visible = visible;
+	return visible;
 }
 
 static Oid
@@ -1830,7 +1820,28 @@ resolve_query(Query *query)
 
 		if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_VIEW || !in_base_schema(get_rel_namespace(rte->relid)))
 			continue;
+		/*
+		 * The parser locked the relation this reference first resolved to (the root version);
+		 * nothing holds a lock on the edition's version we are swapping in. Take the statement's
+		 * lock on it before planning and execution open it, or an assertion-enabled server trips
+		 * CheckRelationLockedByMe (and, in general, the substituted relation could be dropped from
+		 * under the statement). Waiting for that lock can let another session replace the version:
+		 * look it up again until it is stable, as RangeVarGetRelid does.
+		 */
 		vis = visible_version(RelationRelationId, rte->relid);
+		while (OidIsValid(vis) && vis != rte->relid)
+		{
+			Oid			again;
+
+			LockRelationOid(vis, rte->rellockmode);
+			if (!resolve_stale)
+				break;
+			again = visible_version(RelationRelationId, rte->relid);
+			if (again == vis)
+				break;
+			UnlockRelationOid(vis, rte->rellockmode);
+			vis = again;
+		}
 		if (vis == rte->relid)
 			continue;
 		if (!OidIsValid(vis))
@@ -1843,14 +1854,6 @@ resolve_query(Query *query)
 							errmsg("the version of view %s.%s in this edition has different columns",
 								   get_namespace_name(get_rel_namespace(rte->relid)), get_rel_name(rte->relid)),
 							errhint("Refer to it without the schema name.")));
-		/*
-		 * The parser locked the relation this reference first resolved to (the root version);
-		 * nothing holds a lock on the edition's version we are swapping in. Take the statement's
-		 * lock on it before planning and execution open it, or an assertion-enabled server trips
-		 * CheckRelationLockedByMe (and, in general, the substituted relation could be dropped from
-		 * under the statement).
-		 */
-		LockRelationOid(vis, rte->rellockmode);
 		if (rte->perminfoindex != 0)
 			getRTEPermissionInfo(query->rteperminfos, rte)->relid = vis;
 		rte->relid = vis;
@@ -1889,7 +1892,7 @@ resolve_walker(Node *node, void *context)
 static void
 ebr_post_parse_analyze(ParseState *pstate, Query *query, EBR_JUMBLE_CONST JumbleState *jstate)
 {
-	bool		pushed = false;
+	volatile bool pushed = false;
 
 	if (prev_post_parse_analyze)
 		prev_post_parse_analyze(pstate, query, jstate);
