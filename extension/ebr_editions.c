@@ -23,8 +23,6 @@
 
 #include "ebr_common.h"
 
-#define TEXT_ARG_OR_NULL(n) (PG_ARGISNULL(n) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(n)))
-#define NAME_ARG_OR_NULL(n) (PG_ARGISNULL(n) ? NULL : pstrdup(NameStr(*PG_GETARG_NAME(n))))
 
 static char *session_edition = NULL;
 static char *session_edition_guc = NULL;
@@ -145,15 +143,6 @@ text_array_datum(List *items)
 	foreach(lc, items)
 		elems[foreach_current_index(lc)] = CStringGetTextDatum((char *) lfirst(lc));
 	return PointerGetDatum(construct_array_builtin(elems, n, TEXTOID));
-}
-
-static Datum
-name_datum(const char *s)
-{
-	Name		nm = (Name) palloc0(NAMEDATALEN);
-
-	namestrcpy(nm, s);
-	return NameGetDatum(nm);
 }
 
 /* -------------------------------------------------------------------------------------------
@@ -606,23 +595,15 @@ ebr_drop_edition(PG_FUNCTION_ARGS)
 {
 	char	   *ed = ebr_edition(TEXT_ARG_OR_NULL(0));
 	bool		cascade = !PG_ARGISNULL(1) && PG_GETARG_BOOL(1);
-	char	   *saved_path = pstrdup(namespace_search_path ? namespace_search_path : "");
+	int			path_level;
 
 	if (strcmp(ed, ebr_current_edition()) == 0 && !ebr_is_effective_root(ed))
 		ebr_raise("55006", "ORA-38805", NULL, "edition \"%s\" is in use by this session", ed);
-	/* The caller's path was needed only for the in-use check.  Do not run the
-	 * definer-rights implementation with that untrusted path; restore it even
-	 * when the implementation fails. */
-	PG_TRY();
-	{
-		SetConfigOption("search_path", "pg_catalog, pg_temp", PGC_SUSET, PGC_S_SESSION);
-		(void) DirectFunctionCall2(ebr_drop_edition_impl, CStringGetTextDatum(ed), BoolGetDatum(cascade));
-	}
-	PG_FINALLY();
-	{
-		SetConfigOption("search_path", saved_path, PGC_SUSET, PGC_S_SESSION);
-	}
-	PG_END_TRY();
+	/* The caller's path was needed only for the in-use check: do not run the rest, with the rights
+	 * of the extension owner, with that untrusted path. */
+	path_level = ebr_safe_path_begin();
+	(void) DirectFunctionCall2(ebr_drop_edition_impl, CStringGetTextDatum(ed), BoolGetDatum(cascade));
+	ebr_safe_path_end(path_level);
 	PG_RETURN_VOID();
 }
 
@@ -677,37 +658,23 @@ PG_FUNCTION_INFO_V1(ebr_clean_unusable_editions);
 Datum
 ebr_clean_unusable_editions(PG_FUNCTION_ARGS)
 {
-	char	   *saved_path = pstrdup(namespace_search_path ? namespace_search_path : "");
-	char	   *current = ebr_current_edition();
-	char	   *prev_int = ebr_save_internal();
 	ListCell   *lc;
 
-	if (current == NULL)
-		current = pstrdup("");
-	PG_TRY();
+	/* an unusable edition is never the edition of a session */
+	foreach(lc, ebr_qlist("SELECT edition_name FROM ebr.edition WHERE NOT usable ORDER BY edition_name", 0))
 	{
-		SetConfigOption("search_path", "pg_catalog, pg_temp", PGC_SUSET, PGC_S_SESSION);
-		foreach(lc, ebr_qlist("SELECT edition_name FROM ebr.edition WHERE NOT usable ORDER BY edition_name", 0))
-		{
-			char	   *ed = (char *) lfirst(lc);
-			bool		has_child = ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.edition WHERE parent_name = $1)", 1, ed);
-			bool		is_default = strcmp(ed, ebr_default_edition()) == 0 ||
-				ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.role_default WHERE edition_name = $1)", 1, ed);
+		char	   *ed = (char *) lfirst(lc);
 
-			if (ebr_is_effective_root(ed) || has_child || is_default || strcmp(ed, current) == 0)
-			{
-				ereport(NOTICE, (errmsg_internal("pg_ebr: keeping unusable edition %s because it is a root, has descendants, is default, or is in use", ed)));
-				continue;
-			}
-			(void) DirectFunctionCall2(ebr_drop_edition_impl, CStringGetTextDatum(ed), BoolGetDatum(true));
+		if (ebr_is_effective_root(ed) ||
+			ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.edition WHERE parent_name = $1)", 1, ed) ||
+			strcmp(ed, ebr_default_edition()) == 0 ||
+			ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.role_default WHERE edition_name = $1)", 1, ed))
+		{
+			ereport(NOTICE, (errmsg_internal("pg_ebr: keeping unusable edition %s because it is a root, has descendants, or is default", ed)));
+			continue;
 		}
+		(void) DirectFunctionCall2(ebr_drop_edition_impl, CStringGetTextDatum(ed), BoolGetDatum(true));
 	}
-	PG_FINALLY();
-	{
-		ebr_restore_internal(prev_int);
-		SetConfigOption("search_path", saved_path, PGC_SUSET, PGC_S_SESSION);
-	}
-	PG_END_TRY();
 	PG_RETURN_VOID();
 }
 

@@ -36,49 +36,6 @@
 
 #include "ebr_common.h"
 
-#define S(x) ((x) ? (x) : "")
-#define NAME_ARG_OR_NULL(n) (PG_ARGISNULL(n) ? NULL : pstrdup(NameStr(*PG_GETARG_NAME(n))))
-#define OID_ARG(n) (PG_ARGISNULL(n) ? InvalidOid : PG_GETARG_OID(n))
-
-static char *
-oidstr(Oid o)
-{
-	return OidIsValid(o) ? psprintf("%u", o) : NULL;
-}
-
-static Oid
-stroid(const char *s)
-{
-	return s ? (Oid) strtoul(s, NULL, 10) : InvalidOid;
-}
-
-static bool
-streq(const char *a, const char *b)
-{
-	return a != NULL && b != NULL && strcmp(a, b) == 0;
-}
-
-static char *
-qi(const char *s)
-{
-	return pstrdup(quote_identifier(S(s)));
-}
-
-static char *
-upper_ascii(const char *s)
-{
-	char	   *r = pstrdup(S(s));
-
-	for (char *p = r; *p; p++)
-		*p = pg_toupper((unsigned char) *p);
-	return r;
-}
-
-static char *
-regclass_text(Oid o)
-{
-	return OidIsValid(o) ? DatumGetCString(DirectFunctionCall1(regclassout, ObjectIdGetDatum(o))) : NULL;
-}
 
 static bool
 pipeline_off(void)

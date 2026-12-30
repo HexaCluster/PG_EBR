@@ -151,4 +151,62 @@ extern Datum ebr_apply_forward_call(int32 version, int32 batch, bool batch_given
 extern Datum ebr_create_ev_trigger_call(Oid view, const char *name, bool before, int events,
 										ArrayType *columns, Oid function, ArrayType *args, bool replace);
 
+/* Arguments of the SQL functions, NULL or InvalidOid when they are NULL */
+#define TEXT_ARG_OR_NULL(n) (PG_ARGISNULL(n) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(n)))
+#define NAME_ARG_OR_NULL(n) (PG_ARGISNULL(n) ? NULL : pstrdup(NameStr(*PG_GETARG_NAME(n))))
+#define OID_ARG(n) (PG_ARGISNULL(n) ? InvalidOid : PG_GETARG_OID(n))
+
+/* Small helpers for the text values that the registry queries take and return. NULL is accepted. */
+#define S(x) ((x) ? (x) : "")
+
+static inline char *
+oidstr(Oid o)
+{
+	return OidIsValid(o) ? psprintf("%u", o) : NULL;
+}
+
+static inline Oid
+stroid(const char *s)
+{
+	return s ? (Oid) strtoul(s, NULL, 10) : InvalidOid;
+}
+
+static inline bool
+streq(const char *a, const char *b)
+{
+	return a != NULL && b != NULL && strcmp(a, b) == 0;
+}
+
+static inline char *
+qi(const char *s)
+{
+	return pstrdup(quote_identifier(S(s)));
+}
+
+static inline char *
+upper_ascii(const char *s)
+{
+	char	   *r = pstrdup(S(s));
+
+	for (char *p = r; *p; p++)
+		*p = pg_toupper((unsigned char) *p);
+	return r;
+}
+
+/* o::regclass::text */
+static inline char *
+regclass_text(Oid o)
+{
+	return OidIsValid(o) ? DatumGetCString(DirectFunctionCall1(regclassout, ObjectIdGetDatum(o))) : NULL;
+}
+
+static inline Datum
+name_datum(const char *s)
+{
+	Name		nm = (Name) palloc0(NAMEDATALEN);
+
+	namestrcpy(nm, s);
+	return NameGetDatum(nm);
+}
+
 #endif

@@ -35,44 +35,12 @@
 
 #include "ebr_common.h"
 
-#define S(x) ((x) ? (x) : "")
-#define TEXT_ARG_OR_NULL(n) (PG_ARGISNULL(n) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(n)))
-#define NAME_ARG_OR_NULL(n) (PG_ARGISNULL(n) ? NULL : pstrdup(NameStr(*PG_GETARG_NAME(n))))
-#define OID_ARG(n) (PG_ARGISNULL(n) ? InvalidOid : PG_GETARG_OID(n))
-
-static char *
-oidstr(Oid o)
-{
-	return OidIsValid(o) ? psprintf("%u", o) : NULL;
-}
-
-static Oid
-stroid(const char *s)
-{
-	return s ? (Oid) strtoul(s, NULL, 10) : InvalidOid;
-}
 
 /* format('%L', x) */
 static char *
 lit(const char *s)
 {
 	return s ? quote_literal_cstr(s) : pstrdup("NULL");
-}
-
-static char *
-qi(const char *s)
-{
-	return pstrdup(quote_identifier(S(s)));
-}
-
-static char *
-upper_ascii(const char *s)
-{
-	char	   *r = pstrdup(S(s));
-
-	for (char *p = r; *p; p++)
-		*p = pg_toupper((unsigned char) *p);
-	return r;
 }
 
 /* pg_describe_object(classid, objid, 0); NULL when the object is gone */
@@ -735,8 +703,6 @@ definition_sql(Oid classid, Oid objid, const char *target, const char *render_ed
 				appendStringInfo(&buf, ", COLLATION = %s", generate_collation_name(range->rngcollation));
 			if (OidIsValid(range->rngsubopc))
 				appendStringInfo(&buf, ", SUBTYPE_OPCLASS = %s", generate_opclass_name(range->rngsubopc));
-			if (OidIsValid(range->rngcanonical))
-				appendStringInfo(&buf, ", CANONICAL = %s", range_option_function(range->rngcanonical));
 			if (OidIsValid(range->rngsubdiff))
 				appendStringInfo(&buf, ", SUBTYPE_DIFF = %s", range_option_function(range->rngsubdiff));
 			appendStringInfoChar(&buf, ')');
@@ -1259,15 +1225,6 @@ ebr_obj_kind_sql(PG_FUNCTION_ARGS)
 	if (k == NULL)
 		PG_RETURN_NULL();
 	PG_RETURN_TEXT_P(cstring_to_text(k));
-}
-
-static Datum
-name_datum(const char *s)
-{
-	Name		nm = (Name) palloc0(NAMEDATALEN);
-
-	namestrcpy(nm, s);
-	return NameGetDatum(nm);
 }
 
 PG_FUNCTION_INFO_V1(ebr_obj_namespace_sql);

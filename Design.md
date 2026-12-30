@@ -178,7 +178,7 @@ Simple catalog lookups use the system caches. Catalog queries and rendering run 
 
 **Trigger context that a session cannot fake (D-026)**
 - While a crossedition trigger body runs, the existing fmgr hook keeps a context stack in library memory (`needs_fmgr_hook` marks the functions of registered crossedition trigger versions). This gives rule R-28.
-- Apply mode (R-29) is held by `ebr._apply_forward` while it runs. That function builds its own `UPDATE` from the registry and catalogs, never from caller input, and runs it with the caller's privileges.
+- Apply mode (R-29) is held by `ebr.apply_crossedition_trigger` while it runs. That function builds its own `UPDATE` from the registry and catalogs, never from caller input, and runs it with the caller's privileges.
 - Neither is a session setting, so no `SET` can switch triggers off.
 
 **Cost** (`bench/trigger_dispatch.sql`, against the same trigger as a plain trigger)
@@ -206,8 +206,8 @@ With `ebr.hooks = off`, the event triggers underneath stay in force as the safet
 - Prepared statements are re-analysed by PostgreSQL when `search_path` changes, and follow the new edition.
 - The replacement needs the same column shape (views) or result type (functions), otherwise an error asks for the unqualified name. Analysis has already fixed column positions and types.
 - An object dropped in the edition gives "does not exist".
-- Explicit layer names (`"app$v2".f()`) are left alone (D-025).
-- Resolutions are cached per session and cleared on any function or relation change.
+- An explicit layer name (`"app$v2".f()`) means that very version (D-025). It can only be used from the edition of the layer or from a descendant of it; from another edition the reference is refused (42501, ORA-38802).
+- Resolutions and the list of layers are cached per session and cleared on any function or relation change, and at the end of a `REPEATABLE READ` or `SERIALIZABLE` transaction, whose snapshot can be older than the change. The registry cache used by triggers is read with a catalog snapshot for the same reason.
 - Not covered: types and casts in qualified form (L-01).
 
 **Cached plans (L-21 resolved).** When a new version or a marker covers an object, the covered version is recorded. At the end of pg_ebr's processing, PostgreSQL's ordinary invalidation for it is sent. Every backend then re-plans the cached plans that used it (prepared statements, PL/pgSQL), and the re-plan resolves to the new version. The sending is deferred because PostgreSQL refuses new subtransactions while invalidations are pending.
@@ -352,7 +352,7 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 | D-022 | C implementation of the per-row dispatch (cached registry); existing hooks allowed |
 | D-023 | Registry writes through row-level security tied to object ownership |
 | D-024 | Hooks behind `ebr.hooks` (on by default); decisions in SQL helpers, C only routes |
-| D-025 | Qualified-name resolution swaps only root-version references in base schemas, with a shape check |
+| D-025 | Qualified-name resolution swaps only root-version references in base schemas, with a shape check. References to a layer outside the current edition and its ancestors are refused |
 | D-026 | Trigger context held in the library (fmgr hook, C apply), not in session settings |
 | D-027 | The C library is required; no pure-SQL mode; managed services out of scope |
 | D-028 | Row triggers on editioning views: on the base table behind a C wrapper, firing only for DML through the view |

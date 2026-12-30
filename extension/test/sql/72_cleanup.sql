@@ -30,4 +30,13 @@ SELECT ebr_test.eq(
 SELECT ebr_test.eq(
   (SELECT count(*)::int FROM pg_namespace WHERE nspname = 'protdb$parent'),
   1, 'layer schema of edition with descendants is preserved');
+
+-- dropping an edition does not make a SET LOCAL search_path permanent
+SET search_path = public;
+BEGIN;
+SET LOCAL search_path = protdb;
+CALL ebr.drop_edition('child', cascade => true);
+SELECT ebr_test.eq(current_setting('search_path'), 'protdb', 'the path is kept in the transaction');
+COMMIT;
+SELECT ebr_test.eq(current_setting('search_path'), 'public', 'the path of the session is back');
 RESET search_path;

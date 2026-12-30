@@ -32,33 +32,10 @@
 
 #include "ebr_common.h"
 
-#define S(x) ((x) ? (x) : "")
-#define TEXT_ARG_OR_NULL(n) (PG_ARGISNULL(n) ? NULL : text_to_cstring(PG_GETARG_TEXT_PP(n)))
-#define NAME_ARG_OR_NULL(n) (PG_ARGISNULL(n) ? NULL : pstrdup(NameStr(*PG_GETARG_NAME(n))))
-#define OID_ARG(n) (PG_ARGISNULL(n) ? InvalidOid : PG_GETARG_OID(n))
 
 /* Regular expressions passed as parameters, so that SQL quoting does not get in the way. */
 #define RE_CREATE_VIEW		"^\\s*create\\s+(or\\s+replace\\s+)?view\\s"
 #define RE_CREATE_TRIGGER	"^\\s*create\\s+(or\\s+replace\\s+)?(constraint\\s+)?trigger\\s"
-
-static char *
-oidstr(Oid o)
-{
-	return OidIsValid(o) ? psprintf("%u", o) : NULL;
-}
-
-static char *
-qi(const char *s)
-{
-	return pstrdup(quote_identifier(S(s)));
-}
-
-/* p::regclass::text (NULL for InvalidOid) */
-static char *
-regclass_text(Oid o)
-{
-	return OidIsValid(o) ? DatumGetCString(DirectFunctionCall1(regclassout, ObjectIdGetDatum(o))) : NULL;
-}
 
 static char *
 function_identity(Oid function)
@@ -68,12 +45,6 @@ function_identity(Oid function)
 											get_func_name(function));
 
 	return psprintf("%s(%s)", name, S(args));
-}
-
-static bool
-streq(const char *a, const char *b)
-{
-	return a != NULL && b != NULL && strcmp(a, b) == 0;
 }
 
 static void

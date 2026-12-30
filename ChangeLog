@@ -30,6 +30,8 @@ Editioned objects:
     are bound again to its new version. Cached plans are refreshed.
   - Schema-qualified references to functions, procedures and views follow
     the edition of the session.
+  - An explicit reference to the schema of an edition is refused from an
+    edition that does not descend from it (ORA-38802).
   - ebr.create_noneditionable() creates an object that is the same in
     every edition, ebr.alter_editionable() changes the property before
     the schema is enabled.
@@ -76,7 +78,8 @@ Known problems:
   - Redefining a type in an edition does not give new versions of the
     functions that have it as argument.
   - INSTEAD OF triggers and comments are not copied with an inherited
-    view. Aggregates and range types can not be copied.
+    view. Aggregates, and range types with a canonical function, can not
+    be copied.
   - GRANT and REVOKE ON ALL ... IN SCHEMA only reach the root edition, use
     the schemas of the editions too.
   - A USE grant is not removed by DROP ROLE, call ebr.revoke_use() first.

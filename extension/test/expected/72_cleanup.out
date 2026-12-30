@@ -48,7 +48,7 @@ CALL
 UPDATE ebr.edition SET usable = false WHERE edition_name = 'parent';
 UPDATE 1
 CALL ebr.clean_unusable_editions();
-NOTICE:  pg_ebr: keeping unusable edition parent because it is a root, has descendants, is default, or is in use
+NOTICE:  pg_ebr: keeping unusable edition parent because it is a root, has descendants, or is default
 CALL
 SELECT ebr_test.eq(
   (SELECT count(*)::int FROM ebr.edition WHERE edition_name = 'parent'),
@@ -72,6 +72,29 @@ SELECT ebr_test.eq(
                             eq                             
 -----------------------------------------------------------
  ok: layer schema of edition with descendants is preserved
+(1 row)
+
+-- dropping an edition does not make a SET LOCAL search_path permanent
+SET search_path = public;
+SET
+BEGIN;
+BEGIN
+SET LOCAL search_path = protdb;
+SET
+CALL ebr.drop_edition('child', cascade => true);
+CALL
+SELECT ebr_test.eq(current_setting('search_path'), 'protdb', 'the path is kept in the transaction');
+                   eq                    
+-----------------------------------------
+ ok: the path is kept in the transaction
+(1 row)
+
+COMMIT;
+COMMIT
+SELECT ebr_test.eq(current_setting('search_path'), 'public', 'the path of the session is back');
+                 eq                  
+-------------------------------------
+ ok: the path of the session is back
 (1 row)
 
 RESET search_path;
