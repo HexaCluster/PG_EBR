@@ -1,0 +1,81 @@
+-- Editioning-view trigger wrappers must not bypass function EXECUTE privileges.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA app AUTHORIZATION regress_ebr_app;
+CREATE SCHEMA
+CALL ebr.enable_editions('app');
+CALL
+SET ROLE regress_ebr_app;
+SET
+CALL ebr.set_edition('ora$base', 'app');
+CALL
+CREATE TABLE base(id int);
+CREATE TABLE
+CREATE TABLE log_(msg text);
+CREATE TABLE
+CALL ebr.create_editioning_view($$CREATE VIEW app.ev AS SELECT id FROM app.base$$);
+CALL
+RESET ROLE;
+RESET
+CREATE FUNCTION app.victim_fn() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER
+AS $$ BEGIN INSERT INTO app.log_ VALUES ('victim executed'); RETURN NEW; END $$;
+CREATE FUNCTION
+ALTER FUNCTION app.victim_fn() OWNER TO regress_ebr_dev;
+ALTER FUNCTION
+REVOKE ALL ON FUNCTION app.victim_fn() FROM PUBLIC;
+REVOKE
+REVOKE ALL ON FUNCTION app.victim_fn() FROM regress_ebr_app;
+REVOKE
+ALTER TABLE app.log_ OWNER TO regress_ebr_dev;
+ALTER TABLE
+GRANT USAGE ON SCHEMA app TO regress_ebr_dev;
+GRANT
+SET ROLE regress_ebr_app;
+SET
+SELECT ebr_test.err($$CREATE TRIGGER attack_view BEFORE INSERT ON app.ev FOR EACH ROW EXECUTE FUNCTION app.victim_fn()$$,
+  '42501', 'view trigger creation checks function EXECUTE', 'permission denied');
+                                                err                                                 
+----------------------------------------------------------------------------------------------------
+ ok: view trigger creation checks function EXECUTE [42501] permission denied for function victim_fn
+(1 row)
+
+-- A wrapper attached directly to the base table is not registered by the
+-- editioning-view creation path.  It must fail closed at invocation too.
+CREATE TRIGGER attack_base BEFORE INSERT ON app.base FOR EACH ROW
+  EXECUTE FUNCTION ebr._ev_trigger('app.victim_fn()');
+CREATE TRIGGER
+SELECT ebr_test.err($$INSERT INTO app.ev VALUES (1)$$,
+  '42501', 'unregistered wrapper checks function EXECUTE', 'permission denied');
+                                                   err                                                   
+---------------------------------------------------------------------------------------------------------
+ ok: unregistered wrapper checks function EXECUTE [42501] permission denied for function app.victim_fn()
+(1 row)
+
+RESET ROLE;
+RESET
+SELECT ebr_test.eq((SELECT count(*) FROM app.log_)::int, 0,
+  'denied wrapper does not execute the victim function');
+                           eq                            
+---------------------------------------------------------
+ ok: denied wrapper does not execute the victim function
+(1 row)
+
+GRANT EXECUTE ON FUNCTION app.victim_fn() TO regress_ebr_app;
+GRANT
+SET ROLE regress_ebr_app;
+SET
+INSERT INTO app.ev VALUES (2);
+INSERT 0 1
+RESET ROLE;
+RESET
+SELECT ebr_test.eq((SELECT count(*) FROM app.log_)::int, 1,
+  'authorized wrapper executes the victim function');
+                         eq                          
+-----------------------------------------------------
+ ok: authorized wrapper executes the victim function
+(1 row)
+
+RESET search_path;
+RESET

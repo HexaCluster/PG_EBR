@@ -1081,6 +1081,7 @@ ebr_ev_trigger(PG_FUNCTION_ARGS)
 	Datum		result;
 	HeapTuple	rt;
 	MemoryContext caller = CurrentMemoryContext;
+	bool		registered_ev = false;
 
 	if (!CALLED_AS_TRIGGER(fcinfo) || !TRIGGER_FIRED_FOR_ROW(td->tg_event))
 		elog(ERROR, "ebr._ev_trigger: not called as a row trigger");
@@ -1110,6 +1111,8 @@ ebr_ev_trigger(PG_FUNCTION_ARGS)
 	for (int i = 0; i < n_versions; i++)
 		if (versions[i].trigger_oid == tg->tgoid)
 		{
+			if (versions[i].ev_name != NULL && !versions[i].nonexistent)
+				registered_ev = true;
 			/* The cache can be reset by nested DDL in the user function.
 			 * Give TG_NAME storage owned by the caller, not by cache_cxt. */
 			vtg.tgname = MemoryContextStrdup(caller, versions[i].name);
@@ -1128,6 +1131,15 @@ ebr_ev_trigger(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_DATATYPE_MISMATCH),
 				 errmsg("function %s does not return trigger", tg->tgargs[0])));
+	/* Registered wrappers were authorized when their trigger was created;
+	 * keep native trigger semantics if EXECUTE is revoked later.  A wrapper
+	 * attached directly to a table has no such registration and must fail
+	 * closed instead of bypassing the function's ACL. */
+	if (!registered_ev &&
+		object_aclcheck(ProcedureRelationId, fn, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("permission denied for function %s", tg->tgargs[0])));
 	vtg.tgfoid = fn;
 	vtd.tg_trigger = &vtg;
 

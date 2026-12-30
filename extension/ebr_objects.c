@@ -1377,6 +1377,19 @@ ebr_resolve_sql(PG_FUNCTION_ARGS)
 	PG_RETURN_DATUM(row_result(fcinfo, values));
 }
 
+/* Public actualize/drop_object commands cross the internal pipeline.  Native
+ * DDL permission checks do not cover the inherited-marker path, so require
+ * ownership of the source object before doing anything.  Hooks use
+ * ebr_actualize_if_inherited directly and retain their native DDL checks. */
+static void
+check_object_command_owner(Oid classid, Oid objid)
+{
+	Oid			owner = owner_of(classid, objid);
+
+	if (!OidIsValid(owner) || (!superuser() && !is_member_of_role(GetUserId(), owner)))
+		ebr_raise("42501", "ORA-01031", NULL, "permission denied to change %s", S(describe(classid, objid)));
+}
+
 /* ALTER ... COMPILE in a child edition (actualize) and DROP of an inherited object. */
 static void
 object_command(const char *kind, const char *name, bool drop)
@@ -1393,6 +1406,7 @@ object_command(const char *kind, const char *name, bool drop)
 	nsp = ebr_obj_namespace(classid, objid);
 	if (!ebr_layer_info(nsp, &schema, &edition) || !ebr_is_editioned(classid, objid))
 		ebr_raise("55000", NULL, NULL, "%s %s is not an editioned object", S(kind), S(name));
+	check_object_command_owner(classid, objid);
 	target = ebr_layer_of(schema, cur);
 	if (!drop)
 	{

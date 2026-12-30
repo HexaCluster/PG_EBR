@@ -1,0 +1,85 @@
+-- Public object commands must enforce object ownership before using the
+-- internal actualization or marker pipeline.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA app AUTHORIZATION regress_ebr_dev;
+CREATE SCHEMA
+GRANT USAGE, CREATE ON SCHEMA app TO regress_ebr_app;
+GRANT
+CALL ebr.enable_editions('app');
+CALL
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.grant_use('v2', 'regress_ebr_app');
+CALL
+SET ROLE regress_ebr_dev;
+SET
+CALL ebr.set_edition('ora$base', 'app');
+CALL
+CREATE FUNCTION actualize_me() RETURNS int LANGUAGE sql AS $$ SELECT 42 $$;
+CREATE FUNCTION
+CREATE FUNCTION drop_me() RETURNS int LANGUAGE sql AS $$ SELECT 43 $$;
+CREATE FUNCTION
+CREATE TABLE tr_t(id int);
+CREATE TABLE
+CREATE FUNCTION tr_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE FUNCTION
+CREATE TRIGGER tr BEFORE INSERT ON tr_t FOR EACH ROW EXECUTE FUNCTION tr_fn();
+CREATE TRIGGER
+RESET ROLE;
+RESET
+SET ROLE regress_ebr_app;
+SET
+CALL ebr.set_edition('v2', 'app');
+CALL
+SELECT ebr_test.err($$CALL ebr.actualize('function', 'app.actualize_me()')$$,
+  '42501', 'non-owner actualize is denied', 'permission denied');
+                                                             err                                                              
+------------------------------------------------------------------------------------------------------------------------------
+ ok: non-owner actualize is denied [42501] permission denied to change function actualize_me() | Oracle equivalent: ORA-01031
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.drop_object('function', 'app.drop_me()')$$,
+  '42501', 'non-owner drop_object is denied', 'permission denied');
+                                                            err                                                            
+---------------------------------------------------------------------------------------------------------------------------
+ ok: non-owner drop_object is denied [42501] permission denied to change function drop_me() | Oracle equivalent: ORA-01031
+(1 row)
+
+SELECT ebr_test.err($$CALL ebr.drop_trigger('tr', 'app.tr_t')$$,
+  '42501', 'non-owner inherited trigger drop is denied');
+                                                              err                                                              
+-------------------------------------------------------------------------------------------------------------------------------
+ ok: non-owner inherited trigger drop is denied [42501] new row violates row-level security policy for table "trigger_version"
+(1 row)
+
+SELECT ebr_test.eq(
+  (SELECT count(*) FROM ebr.nonexistent WHERE object_name = 'drop_me')::int,
+  0, 'denied drop_object leaves no marker');
+                   eq                    
+-----------------------------------------
+ ok: denied drop_object leaves no marker
+(1 row)
+
+SELECT ebr_test.eq(
+  (SELECT count(*) FROM ebr.trigger_version
+   WHERE table_oid = 'app.tr_t'::regclass AND edition_name = 'v2' AND nonexistent)::int,
+  0, 'denied trigger drop leaves no registry marker');
+                        eq                         
+---------------------------------------------------
+ ok: denied trigger drop leaves no registry marker
+(1 row)
+
+SELECT ebr_test.eq(to_regprocedure('app$v2.actualize_me()') IS NULL, true,
+  'denied actualize leaves no child copy');
+                    eq                     
+-------------------------------------------
+ ok: denied actualize leaves no child copy
+(1 row)
+
+RESET ROLE;
+RESET
+RESET search_path;
+RESET

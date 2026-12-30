@@ -10,6 +10,7 @@
 
 #include "access/htup_details.h"
 #include "catalog/pg_collation.h"
+#include "catalog/pg_proc.h"
 #include "commands/trigger.h"
 #include "executor/spi.h"
 #include "fmgr.h"
@@ -17,6 +18,7 @@
 #include "miscadmin.h"
 #include "nodes/parsenodes.h"
 #include "tcop/pquery.h"
+#include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -1161,6 +1163,11 @@ ebr_create_ev_trigger(PG_FUNCTION_ARGS)
 	if (!ebr_qbool("SELECT ebr._owns_relation($1::oid) AND ebr._owns_relation($2::oid)",
 				   2, oidstr(view), tbl[0]))
 		ebr_raise("42501", NULL, NULL, "permission denied to create a trigger on this editioning view");
+	/* The wrapper hides the user's function behind a text argument, so the
+	 * native CREATE TRIGGER check on ebr._ev_trigger alone is not enough. */
+	if (!OidIsValid(function) ||
+		object_aclcheck(ProcedureRelationId, function, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
+		ebr_raise("42501", NULL, NULL, "permission denied for function %s", S(get_func_name(function)));
 	ebr_registry_write_on();
 	initStringInfo(&ev);
 	if (events & 4)
