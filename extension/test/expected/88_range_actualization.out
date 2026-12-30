@@ -1,5 +1,5 @@
 -- Range types are editionable and must be rendered with their range options.
--- Aggregates remain an explicit feature refusal rather than a partial copy.
+-- Aggregates are in 91_aggregates.sql.
 \i test/reset.sql
 -- Shared by every test file: start from a clean extension and a clean set of test schemas,
 -- then load the assertion helpers. Kept quiet so expected outputs stay short.
@@ -18,11 +18,6 @@ CREATE TYPE app.float_range AS RANGE (
   MULTIRANGE_TYPE_NAME = app.custom_float_multirange
 );
 CREATE TYPE
-CREATE FUNCTION app.transition(int, int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT $1 + $2 $$;
-CREATE FUNCTION
-CREATE AGGREGATE app.total(int) (
-  SFUNC = app.transition, STYPE = int, INITCOND = '0');
-CREATE AGGREGATE
 CALL ebr.create_edition('v2');
 CALL
 CALL ebr.set_edition('v2', 'app');
@@ -52,13 +47,6 @@ SELECT ebr_test.eq(lower('[1.0,2.0)'::"app$v2".float_range), 1.0::float8,
                  eq                  
 -------------------------------------
  ok: actualized range type is usable
-(1 row)
-
-SELECT ebr_test.err($$COMMENT ON AGGREGATE app.total(int) IS 'attack'$$, '0A000',
-  'aggregate actualization refuses cleanly', 'cannot re-create aggregate');
-                                          err                                           
-----------------------------------------------------------------------------------------
- ok: aggregate actualization refuses cleanly [0A000] cannot re-create aggregate objects
 (1 row)
 
 RESET search_path;

@@ -43,6 +43,15 @@ CREATE FUNCTION ev_up() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.local :
 CREATE TRIGGER emp_up BEFORE INSERT ON emp FOR EACH ROW EXECUTE FUNCTION ev_up();   -- on the v2 editioning view
 CREATE OR REPLACE FUNCTION audit_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log_ VALUES ('audit v2 ' || NEW.id); RETURN NEW; END $$;
 CALL ebr.set_editioning_view_read_only('emp', false);
+-- a partitioned table with a trigger, disabled on one partition, and an aggregate
+CREATE TABLE part_ (id int, seen text) PARTITION BY RANGE (id);
+CREATE TABLE part1 PARTITION OF part_ FOR VALUES FROM (0) TO (10);
+CREATE TABLE part2 PARTITION OF part_ FOR VALUES FROM (10) TO (20);
+CREATE FUNCTION part_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.seen := 'part v2'; RETURN NEW; END $$;
+CREATE TRIGGER part_tr BEFORE INSERT ON part_ FOR EACH ROW EXECUTE FUNCTION part_fn();
+ALTER TABLE part2 DISABLE TRIGGER part_tr;
+CREATE FUNCTION agg_sf(int, int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT $1 + $2 $$;
+CREATE AGGREGATE agg_total(int) (SFUNC = agg_sf, STYPE = int, INITCOND = '0');
 -- The role is created and cleaned up by scripts/test_dump_restore.sh.
 CALL ebr.grant_use('v2', 'regress_ebr_dumpapp');
 CALL ebr.create_edition('v3');

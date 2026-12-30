@@ -2167,6 +2167,32 @@ visible_version(Oid classid, Oid objid)
 	return visible;
 }
 
+/* Can a call of b, already analysed, call a instead? Aggregates and window functions have their own
+ * syntax, and so do ordered-set aggregates. */
+static bool
+same_function_kind(Oid a, Oid b)
+{
+	char		kind = get_func_prokind(a);
+	HeapTuple	ta;
+	HeapTuple	tb;
+	bool		same;
+
+	if (kind != get_func_prokind(b))
+		return false;
+	if (kind != PROKIND_AGGREGATE)
+		return true;
+	ta = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(a));
+	tb = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(b));
+	same = HeapTupleIsValid(ta) && HeapTupleIsValid(tb) &&
+		((Form_pg_aggregate) GETSTRUCT(ta))->aggkind == ((Form_pg_aggregate) GETSTRUCT(tb))->aggkind &&
+		((Form_pg_aggregate) GETSTRUCT(ta))->aggnumdirectargs == ((Form_pg_aggregate) GETSTRUCT(tb))->aggnumdirectargs;
+	if (HeapTupleIsValid(ta))
+		ReleaseSysCache(ta);
+	if (HeapTupleIsValid(tb))
+		ReleaseSysCache(tb);
+	return same;
+}
+
 static Oid
 swap_function(Oid funcid)
 {
@@ -2184,6 +2210,10 @@ swap_function(Oid funcid)
 	if (get_func_rettype(vis) != get_func_rettype(funcid) || get_func_retset(vis) != get_func_retset(funcid))
 		ereport(ERROR, (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
 						errmsg("the version of %s in this edition has a different result type", format_procedure(funcid)),
+						errhint("Refer to it without the schema name.")));
+	if (!same_function_kind(vis, funcid))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+						errmsg("the version of %s in this edition is not of the same kind (function or aggregate)", format_procedure(funcid)),
 						errhint("Refer to it without the schema name.")));
 	return vis;
 }
@@ -2284,6 +2314,18 @@ resolve_walker(Node *node, void *context)
 		FuncExpr   *f = (FuncExpr *) node;
 
 		f->funcid = swap_function(f->funcid);
+	}
+	else if (IsA(node, Aggref))
+	{
+		Aggref	   *a = (Aggref *) node;
+
+		a->aggfnoid = swap_function(a->aggfnoid);
+	}
+	else if (IsA(node, WindowFunc))
+	{
+		WindowFunc *w = (WindowFunc *) node;
+
+		w->winfnoid = swap_function(w->winfnoid);
 	}
 	return expression_tree_walker(node, resolve_walker, context);
 }

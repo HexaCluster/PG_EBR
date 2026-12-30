@@ -127,9 +127,9 @@ SELECT ebr_test.err($$CALL ebr.actualize('view', 'nope')$$, '42P01', 'unknown vi
 (1 row)
 
 SELECT ebr_test.err($$CALL ebr.actualize('widget', 'x')$$, '22023', 'unknown kind');
-                                           err                                           
------------------------------------------------------------------------------------------
- ok: unknown kind [22023] unknown object kind "widget" (view, function, procedure, type)
+                                                err                                                 
+----------------------------------------------------------------------------------------------------
+ ok: unknown kind [22023] unknown object kind "widget" (view, function, procedure, aggregate, type)
 (1 row)
 
 RESET search_path;

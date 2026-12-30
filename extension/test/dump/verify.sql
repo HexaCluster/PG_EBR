@@ -23,6 +23,14 @@ ROLLBACK;
 CALL ebr.set_edition('v3');
 SELECT shared_f() AS noneditionable_in_v3;
 SELECT id, phone, tag FROM dir ORDER BY id;
+BEGIN;
+INSERT INTO part_ (id) VALUES (1), (11);
+SELECT * FROM part_ ORDER BY id;
+ALTER TABLE part2 ENABLE TRIGGER part_tr;
+INSERT INTO part_ (id) VALUES (12);
+SELECT * FROM part_ WHERE id = 12;
+SELECT agg_total(id) FROM part_;
+ROLLBACK;
 DO $$
 DECLARE
   failed boolean := false;

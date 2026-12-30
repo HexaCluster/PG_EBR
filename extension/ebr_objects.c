@@ -8,8 +8,10 @@
 
 #include "access/htup_details.h"
 #include "catalog/objectaddress.h"
+#include "catalog/pg_aggregate.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_class.h"
+#include "catalog/pg_operator.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_range.h"
 #include "catalog/pg_trigger.h"
@@ -387,7 +389,8 @@ is_marker(Oid classid, Oid objid, bool check_dropped)
 					 " WHERE m.objid = $1::oid AND m.object_class = $2"
 					 "   AND m.objid::text = ANY (string_to_array(rtrim($3, ','), ','))"
 					 "   AND d.address_names[array_length(d.address_names, 1)] = m.object_name"
-					 "   AND ((m.object_class = 'proc' AND d.object_type = m.object_kind"
+					 "   AND ((m.object_class = 'proc'"
+					 "         AND d.object_type = CASE m.object_kind WHEN 'aggregate' THEN 'function' ELSE m.object_kind END"
 					 "         AND COALESCE((SELECT string_agg(ebr._format_type(x::regtype::oid), ', ' ORDER BY ord)"
 					 "                       FROM unnest(d.address_args) WITH ORDINALITY u(x, ord)), '') = m.argtypes)"
 					 "      OR (m.object_class = 'rel' AND d.object_type = 'view'"
@@ -518,7 +521,8 @@ create_marker(const char *marker_id)
 			ebr_exec(psprintf("CREATE FUNCTION %s.%s(%s) RETURNS %s LANGUAGE plpgsql AS %s",
 							   qi(layer), qi(name), S(args), S(result), lit(body)), 0);
 		oid = find_in_layer(layer, "proc", name, args);
-		target = psprintf("%s %s.%s(%s)", upper_ascii(kind), qi(layer), qi(name), S(args));
+		/* the marker of an aggregate is a function */
+		target = psprintf("%s %s.%s(%s)", streq(kind, "procedure") ? "PROCEDURE" : "FUNCTION", qi(layer), qi(name), S(args));
 	}
 	else if (cls != NULL && strcmp(cls, "rel") == 0)
 	{
@@ -577,15 +581,89 @@ add_marker(const char *schema, const char *edition, Oid classid, Oid objid, cons
  * Rendering definitions (actualization, re-binding dependents)
  * -----------------------------------------------------------------------------------------*/
 
-/* Range options take a function name, not a regprocedure with an argument list. */
+/*
+ * The name of a function given as an option of an aggregate or of a range type, without its
+ * arguments. Like the names in a view, it is qualified only when the search_path does not find that
+ * function: the copy then uses the version of its own edition.
+ */
 static char *
-range_option_function(Oid funcid)
+option_function(Oid funcid)
 {
-	List	   *names;
-	List	   *args;
+	return quote_qualified_identifier(FunctionIsVisible(funcid) ? NULL : get_namespace_name(get_func_namespace(funcid)),
+									  get_func_name(funcid));
+}
 
-	format_procedure_parts(funcid, &names, &args, false);
-	return quote_qualified_identifier((char *) linitial(names), (char *) lsecond(names));
+/* CREATE AGGREGATE statement, for which PostgreSQL has no pg_get_functiondef(). */
+static char *
+aggregate_definition(Oid objid, const char *target, bool replace)
+{
+	HeapTuple	proctup = SearchSysCache1(PROCOID, ObjectIdGetDatum(objid));
+	HeapTuple	aggtup = SearchSysCache1(AGGFNOID, ObjectIdGetDatum(objid));
+	Form_pg_proc proc;
+	Form_pg_aggregate agg;
+	StringInfoData buf;
+	bool		isnull;
+	Datum		d;
+	char	   *args;
+
+	if (!HeapTupleIsValid(proctup) || !HeapTupleIsValid(aggtup))
+		elog(ERROR, "pg_ebr: aggregate %u not found", objid);
+	proc = (Form_pg_proc) GETSTRUCT(proctup);
+	agg = (Form_pg_aggregate) GETSTRUCT(aggtup);
+	args = TextDatumGetCString(DirectFunctionCall1(pg_get_function_arguments, ObjectIdGetDatum(objid)));
+
+	initStringInfo(&buf);
+	appendStringInfo(&buf, "CREATE %sAGGREGATE %s.%s(%s) (SFUNC = %s, STYPE = %s", replace ? "OR REPLACE " : "",
+					 qi(target), qi(NameStr(proc->proname)), proc->pronargs == 0 ? "*" : args,
+					 option_function(agg->aggtransfn), format_type_with_typemod(agg->aggtranstype, -1));
+#define AGG_FUNCTION(option, column) \
+	if (OidIsValid(agg->column)) \
+		appendStringInfo(&buf, ", " option " = %s", option_function(agg->column))
+#define AGG_FINAL(prefix, fn, extra, modify) \
+	if (OidIsValid(agg->fn)) \
+		appendStringInfo(&buf, ", " prefix "FINALFUNC = %s%s, " prefix "FINALFUNC_MODIFY = %s", option_function(agg->fn), \
+						 agg->extra ? ", " prefix "FINALFUNC_EXTRA" : "", \
+						 agg->modify == AGGMODIFY_READ_ONLY ? "READ_ONLY" : \
+						 agg->modify == AGGMODIFY_SHAREABLE ? "SHAREABLE" : "READ_WRITE")
+	if (agg->aggtransspace != 0)
+		appendStringInfo(&buf, ", SSPACE = %d", agg->aggtransspace);
+	AGG_FINAL("", aggfinalfn, aggfinalextra, aggfinalmodify);
+	AGG_FUNCTION("COMBINEFUNC", aggcombinefn);
+	AGG_FUNCTION("SERIALFUNC", aggserialfn);
+	AGG_FUNCTION("DESERIALFUNC", aggdeserialfn);
+	d = SysCacheGetAttr(AGGFNOID, aggtup, Anum_pg_aggregate_agginitval, &isnull);
+	if (!isnull)
+		appendStringInfo(&buf, ", INITCOND = %s", lit(TextDatumGetCString(d)));
+	AGG_FUNCTION("MSFUNC", aggmtransfn);
+	AGG_FUNCTION("MINVFUNC", aggminvtransfn);
+	if (OidIsValid(agg->aggmtranstype))
+		appendStringInfo(&buf, ", MSTYPE = %s", format_type_with_typemod(agg->aggmtranstype, -1));
+	if (agg->aggmtransspace != 0)
+		appendStringInfo(&buf, ", MSSPACE = %d", agg->aggmtransspace);
+	AGG_FINAL("M", aggmfinalfn, aggmfinalextra, aggmfinalmodify);
+	d = SysCacheGetAttr(AGGFNOID, aggtup, Anum_pg_aggregate_aggminitval, &isnull);
+	if (!isnull)
+		appendStringInfo(&buf, ", MINITCOND = %s", lit(TextDatumGetCString(d)));
+	if (OidIsValid(agg->aggsortop))
+	{
+		HeapTuple	optup = SearchSysCache1(OPEROID, ObjectIdGetDatum(agg->aggsortop));
+		Form_pg_operator op;
+
+		if (!HeapTupleIsValid(optup))
+			elog(ERROR, "cache lookup failed for operator %u", agg->aggsortop);
+		op = (Form_pg_operator) GETSTRUCT(optup);
+		appendStringInfo(&buf, ", SORTOP = OPERATOR(%s.%s)", qi(get_namespace_name(op->oprnamespace)), NameStr(op->oprname));
+		ReleaseSysCache(optup);
+	}
+	if (agg->aggkind == AGGKIND_HYPOTHETICAL)
+		appendStringInfoString(&buf, ", HYPOTHETICAL");
+	appendStringInfo(&buf, ", PARALLEL = %s)", proc->proparallel == PROPARALLEL_SAFE ? "SAFE" :
+					 proc->proparallel == PROPARALLEL_RESTRICTED ? "RESTRICTED" : "UNSAFE");
+#undef AGG_FUNCTION
+#undef AGG_FINAL
+	ReleaseSysCache(aggtup);
+	ReleaseSysCache(proctup);
+	return buf.data;
 }
 
 /* CREATE [OR REPLACE] statement re-creating (classid, objid) in schema target, rendered as
@@ -626,6 +704,8 @@ definition_sql(Oid classid, Oid objid, const char *target, const char *render_ed
 					  format_procedure(objid));
 		sql = psprintf("CREATE %s%s %s.%s(%s", orr, upper_ascii(kind), qi(target), qi(r[0]), def + strlen(head));
 	}
+	else if (kind != NULL && strcmp(kind, "aggregate") == 0)
+		sql = aggregate_definition(objid, target, replace);
 	else if (kind != NULL && strcmp(kind, "type") == 0)
 	{
 		HeapTuple	tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(objid));
@@ -704,7 +784,7 @@ definition_sql(Oid classid, Oid objid, const char *target, const char *render_ed
 			if (OidIsValid(range->rngsubopc))
 				appendStringInfo(&buf, ", SUBTYPE_OPCLASS = %s", generate_opclass_name(range->rngsubopc));
 			if (OidIsValid(range->rngsubdiff))
-				appendStringInfo(&buf, ", SUBTYPE_DIFF = %s", range_option_function(range->rngsubdiff));
+				appendStringInfo(&buf, ", SUBTYPE_DIFF = %s", option_function(range->rngsubdiff));
 			appendStringInfoChar(&buf, ')');
 			sql = buf.data;
 			ReleaseSysCache(rangetup);
@@ -756,11 +836,14 @@ resolve(const char *kind, const char *name, Oid *classid, Oid *objid)
 		if (!OidIsValid(*objid) || get_rel_relkind(*objid) != RELKIND_VIEW)
 			ebr_raise("42P01", "ORA-00942", NULL, "view \"%s\" does not exist", S(name));
 	}
-	else if (lk != NULL && (strcmp(lk, "function") == 0 || strcmp(lk, "procedure") == 0))
+	else if (lk != NULL && (strcmp(lk, "function") == 0 || strcmp(lk, "procedure") == 0 || strcmp(lk, "aggregate") == 0))
 	{
 		const char *k;
 
 		*classid = ProcedureRelationId;
+		/* an aggregate without argument is written count(*) */
+		if (strcmp(lk, "aggregate") == 0 && name != NULL && strlen(name) > 3 && strcmp(name + strlen(name) - 3, "(*)") == 0)
+			name = psprintf("%.*s()", (int) strlen(name) - 3, name);
 		*objid = ebr_resolve_name(to_regprocedure, name);
 		k = OidIsValid(*objid) ? ebr_obj_kind(*classid, *objid) : NULL;
 		if (k == NULL || strcmp(k, lk) != 0)
@@ -774,7 +857,7 @@ resolve(const char *kind, const char *name, Oid *classid, Oid *objid)
 			ebr_raise("42704", "ORA-04043", NULL, "type \"%s\" does not exist", S(name));
 	}
 	else
-		ebr_raise("22023", NULL, NULL, "unknown object kind \"%s\" (view, function, procedure, type)", S(kind));
+		ebr_raise("22023", NULL, NULL, "unknown object kind \"%s\" (view, function, procedure, aggregate, type)", S(kind));
 	if (is_marker(*classid, *objid, false))
 		ebr_raise(strcmp(lk, "view") == 0 ? "42P01" : strcmp(lk, "type") == 0 ? "42704" : "42883",
 				  "ORA-04043", NULL, "%s %s does not exist", lk, S(name));
@@ -1053,7 +1136,8 @@ on_new_version(Oid classid, Oid objid)
 	"  UNION ALL" \
 	"  SELECT 'pg_proc'::regclass, p.oid" \
 	"  FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_proc p ON d.classid = 'pg_proc'::regclass AND p.oid = d.objid" \
-	"  WHERE d.refclassid = $1::oid AND d.refobjid = $2::oid AND d.deptype = 'n' AND p.prosqlbody IS NOT NULL" \
+	"  WHERE d.refclassid = $1::oid AND d.refobjid = $2::oid AND d.deptype = 'n'" \
+	"    AND (p.prosqlbody IS NOT NULL OR p.prokind = 'a')" \
 	") x" \
 	" WHERE ebr._is_editioned(x.classid, x.objid) AND NOT ebr._is_marker(x.classid, x.objid)"
 

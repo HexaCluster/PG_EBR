@@ -55,7 +55,8 @@ chain_tail(const char *edition)
 static char *
 marker_drop_sql(char **m)
 {
-	const char *what = streq(m[0], "rel") ? "VIEW" : streq(m[0], "type") ? "TYPE" : upper_ascii(m[1]);
+	const char *what = streq(m[0], "rel") ? "VIEW" : streq(m[0], "type") ? "TYPE" :
+		streq(m[1], "procedure") ? "PROCEDURE" : "FUNCTION";	/* also for an aggregate */
 
 	if (streq(m[0], "proc"))
 		return psprintf("DROP %s %s.%s(%s)", what, qi(m[2]), qi(m[3]), S(m[4]));

@@ -103,7 +103,7 @@ When pg_ebr runs DDL of its own, it sets the transaction-local flag `ebr.interna
 
 | Dropped object | Marker | What a user sees |
 |---|---|---|
-| Function or procedure | Same signature, body raises | `function f() does not exist` (SQLSTATE 42883) |
+| Function, procedure or aggregate | Function or procedure with the same signature, body raises | `function f() does not exist` (SQLSTATE 42883) |
 | View | View with the same columns, over a set-returning function that raises | `relation "v" does not exist` (42P01) |
 | Type | Shell type | `type "t" is only a shell` (42704, L-04) |
 
@@ -115,12 +115,12 @@ The same mechanism, with status `invalid`, records a dependent that could not be
 
 ## 6. Dependents: rebinding early-bound objects
 
-PostgreSQL binds views and SQL-standard (`BEGIN ATOMIC`) function bodies to object OIDs at creation. When object `Y` is covered by a new version `X` in edition `E`, every early-bound dependent of `Y` is re-created so that it binds to `X` (D-009):
+PostgreSQL binds views, SQL-standard (`BEGIN ATOMIC`) function bodies and the functions of an aggregate to object OIDs at creation. When object `Y` is covered by a new version `X` in edition `E`, every early-bound dependent of `Y` is re-created so that it binds to `X` (D-009):
 
 - A dependent actual in an ancestor of `E`, and visible in `E`, is copied into `E`'s layer. The copy's own dependents are processed in turn, which gives the transitive closure.
 - A dependent actual in `E` or a descendant of `E` is re-created in place, keeping its OID.
 
-**Rendering trick.** The dependent's definition is rendered with `pg_get_viewdef` / `pg_get_functiondef` under the `search_path` of `Y`'s edition, then executed under the target edition's path. `ruleutils` prints a name unqualified exactly when it resolves to the same object under the current path. So `Y` prints unqualified and rebinds to `X`, while every other reference that must keep its binding prints qualified.
+**Rendering trick.** The dependent's definition is rendered with `pg_get_viewdef` / `pg_get_functiondef` (or from `pg_aggregate`) under the `search_path` of `Y`'s edition, then executed under the target edition's path. `ruleutils` prints a name unqualified exactly when it resolves to the same object under the current path. So `Y` prints unqualified and rebinds to `X`, while every other reference that must keep its binding prints qualified.
 
 **Trigger functions.** A trigger whose function is redefined in `E` gets an `E` version that executes the new function (D-020). In Oracle the trigger body is the trigger itself; in PostgreSQL it is the function.
 
@@ -207,6 +207,7 @@ With `ebr.hooks = off`, the event triggers underneath stay in force as the safet
 - After PostgreSQL resolves a query, references to editioned functions, procedures (`CALL`) and views that resolved to the root version in a base schema are replaced by the version the session's edition sees. This covers schema-qualified names, inside inherited PL/pgSQL code too.
 - Prepared statements are re-analysed by PostgreSQL when `search_path` changes, and follow the new edition.
 - The replacement needs the same column shape (views) or result type (functions), otherwise an error asks for the unqualified name. Analysis has already fixed column positions and types.
+- Aggregates are replaced too, also when called as window functions; the version must be of the same kind (a call of an aggregate cannot become a call of a function).
 - An object dropped in the edition gives "does not exist".
 - An explicit layer name (`"app$v2".f()`) means that very version (D-025). It can only be used from the edition of the layer or from a descendant of it; from another edition the reference is refused (42501, ORA-38802).
 - Resolutions and the list of layers are cached per session and cleared on any function or relation change, and at the end of a `REPEATABLE READ` or `SERIALIZABLE` transaction, whose snapshot can be older than the change. The registry cache used by triggers is read with a catalog snapshot for the same reason.
