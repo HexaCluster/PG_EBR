@@ -240,6 +240,8 @@ DROP EXTENSION pg_ebr;          -- keeps the default edition's triggers as plain
 
 ## Known limitations
 
+The known problems of the current version are listed in the [ChangeLog](ChangeLog).
+
 - Schema-qualified references follow the edition for functions, procedures and views; types and casts not yet.
 - Not available on managed PostgreSQL services (custom C extensions required).
 - Row triggers on editioning views cannot have `WHEN` conditions, be constraint triggers or use transition tables.
