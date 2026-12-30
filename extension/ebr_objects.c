@@ -1084,6 +1084,12 @@ rebind_step(void *arg)
 
 	exec_in_edition(definition_sql(s->classid, s->objid, s->target, s->render_edition, s->replace),
 					s->exec_edition, s->exec_home);
+	/* another object it uses may have been dropped in the edition: it is invalid there */
+	{
+		Identity	id = identity(s->classid, s->objid);
+
+		ebr_refuse_marker_dependency(s->classid, find_in_layer(s->target, id.cls, id.name, id.args));
+	}
 	ebr_reown_in_layer(s->classid, s->objid, s->target);
 }
 

@@ -21,6 +21,8 @@
 #include "funcapi.h"
 #include "lib/stringinfo.h"
 #include "miscadmin.h"
+#include "parser/parse_type.h"
+#include "nodes/parsenodes.h"
 #include "tcop/cmdtag.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
@@ -166,10 +168,146 @@ snapshot_drop_markers(void)
 	ebr_set_local("ebr._drop_markers", ids.data);
 }
 
+/* What a CREATE statement creates, as far as its name can collide with a marker. */
+typedef struct CreatedObject
+{
+	bool		routine;		/* a function, procedure or aggregate; else a relation or a type */
+	const char *schema;			/* as written, or NULL */
+	const char *name;
+	const char *args;			/* routines: argument types as in markers, or NULL when not known */
+} CreatedObject;
+
+static bool
+created_name(CreatedObject *o, List *names)
+{
+	if (names == NIL)
+		return false;
+	o->name = strVal(llast(names));
+	o->schema = list_length(names) > 1 ? strVal(list_nth(names, list_length(names) - 2)) : NULL;
+	return true;
+}
+
+static bool
+created_relation(CreatedObject *o, RangeVar *rv)
+{
+	if (rv == NULL)
+		return false;
+	o->name = rv->relname;
+	o->schema = rv->schemaname;
+	return true;
+}
+
+static bool
+created_object(Node *stmt, CreatedObject *o)
+{
+	memset(o, 0, sizeof(*o));
+	if (stmt == NULL)
+		return false;
+	switch (nodeTag(stmt))
+	{
+		case T_CreateFunctionStmt:
+			{
+				CreateFunctionStmt *f = (CreateFunctionStmt *) stmt;
+				StringInfoData args;
+				ListCell   *lc;
+				bool		known = true;
+
+				initStringInfo(&args);
+				foreach(lc, f->parameters)
+				{
+					FunctionParameter *fp = (FunctionParameter *) lfirst(lc);
+					Oid			type;
+
+					if (fp->mode == FUNC_PARAM_OUT || fp->mode == FUNC_PARAM_TABLE)
+						continue;
+					type = LookupTypeNameOid(NULL, fp->argType, true);
+					if (!OidIsValid(type))
+						known = false;
+					else
+						appendStringInfo(&args, "%s%s", args.len > 0 ? ", " : "",
+										 format_type_extended(type, -1, FORMAT_TYPE_ALLOW_INVALID | FORMAT_TYPE_FORCE_QUALIFY));
+				}
+				o->routine = true;
+				o->args = known ? args.data : NULL;
+				return created_name(o, f->funcname);
+			}
+		case T_DefineStmt:
+			o->routine = ((DefineStmt *) stmt)->kind == OBJECT_AGGREGATE;
+			return created_name(o, ((DefineStmt *) stmt)->defnames);
+		case T_CompositeTypeStmt:
+			return created_relation(o, ((CompositeTypeStmt *) stmt)->typevar);
+		case T_CreateEnumStmt:
+			return created_name(o, ((CreateEnumStmt *) stmt)->typeName);
+		case T_CreateRangeStmt:
+			return created_name(o, ((CreateRangeStmt *) stmt)->typeName);
+		case T_CreateDomainStmt:
+			return created_name(o, ((CreateDomainStmt *) stmt)->domainname);
+		case T_ViewStmt:
+			return created_relation(o, ((ViewStmt *) stmt)->view);
+		case T_CreateStmt:
+			return created_relation(o, ((CreateStmt *) stmt)->relation);
+		case T_CreateForeignTableStmt:
+			return created_relation(o, ((CreateForeignTableStmt *) stmt)->base.relation);
+		case T_CreateTableAsStmt:
+			return created_relation(o, ((CreateTableAsStmt *) stmt)->into->rel);
+		case T_CreateSeqStmt:
+			return created_relation(o, ((CreateSeqStmt *) stmt)->sequence);
+		default:
+			return false;
+	}
+}
+
+/* Does the statement create an object that takes the place of this marker (MARKER_COLS)? */
+static bool
+replaces_marker(const CreatedObject *o, char **m)
+{
+	if (!streq(o->name, m[3]) || (o->schema != NULL && !streq(o->schema, m[2])))
+		return false;
+	if (streq(m[0], "proc"))
+		return o->routine && (o->args == NULL || streq(o->args, m[4]));
+	return !o->routine;
+}
+
+/*
+ * A new view or SQL-standard routine that names an object dropped, or invalid, in the edition was
+ * bound to the marker that covers it: the object does not exist here. Returns the marker row.
+ */
+static void
+refuse_marker_dependency(Oid classid, Oid objid)
+{
+	char	  **m = ebr_qrow("WITH src(classid, objid) AS (SELECT $1::oid, $2::oid"
+							 "  UNION ALL SELECT 'pg_rewrite'::regclass, oid FROM pg_catalog.pg_rewrite"
+							 "   WHERE $1::oid = 'pg_class'::regclass AND ev_class = $2::oid)"
+							 " SELECT m.object_class, m.object_kind, m.object_name, m.argtypes, m.edition_name, m.status"
+							 " FROM src JOIN pg_catalog.pg_depend d ON d.classid = src.classid AND d.objid = src.objid AND d.deptype = 'n'"
+							 " JOIN ebr.nonexistent m ON m.objid = d.refobjid AND ebr._class_oid(m.object_class) = d.refclassid"
+							 " WHERE ebr._is_marker(d.refclassid, d.refobjid) ORDER BY m.marker_id LIMIT 1",
+							 2, oidstr(classid), oidstr(objid));
+	char	   *what;
+
+	if (m == NULL)
+		return;
+	what = streq(m[0], "proc") ? psprintf("%s %s(%s)", m[1], m[2], S(m[3])) :
+		psprintf("%s \"%s\"", streq(m[0], "rel") ? "relation" : "type", m[2]);
+	if (streq(m[5], "invalid"))
+		ebr_raise("55000", streq(m[0], "rel") ? "ORA-04063" : "PLS-00905", "Redefine it in this edition first.",
+				  "%s is invalid in edition %s", what, m[4]);
+	ebr_raise(streq(m[0], "rel") ? "42P01" : streq(m[0], "proc") ? "42883" : "42704",
+			  streq(m[0], "rel") ? "ORA-00942" : "ORA-00904",
+			  psprintf("It was dropped in edition %s.", m[4]), "%s does not exist", what);
+}
+
+void
+ebr_refuse_marker_dependency(Oid classid, Oid objid)
+{
+	refuse_marker_dependency(classid, objid);
+}
+
 /*
  * ddl_command_start: remember the layer snapshot and, for CREATE, lift the current edition's
- * markers whose name appears in the statement (D-008); the ones the statement does not re-create
- * are put back at ddl_command_end.
+ * markers that the created object replaces (D-008); the ones the statement does not re-create are
+ * put back at ddl_command_end. Other markers stay, so that a dropped object named in the statement
+ * is not found in the parent edition instead.
  */
 PG_FUNCTION_INFO_V1(ebr_on_ddl_start);
 Datum
@@ -178,6 +316,7 @@ ebr_on_ddl_start(PG_FUNCTION_ARGS)
 	EventTriggerData *trigdata;
 	const char *tag;
 	char	   *cur;
+	CreatedObject created;
 	StringInfoData lifted;
 	ListCell   *lc;
 
@@ -190,7 +329,7 @@ ebr_on_ddl_start(PG_FUNCTION_ARGS)
 	ebr_set_local("ebr._lifted", "");
 	snapshot_drop_markers();
 	tag = GetCommandTagName(trigdata->tag);
-	if (strncmp(tag, "CREATE ", 7) != 0)
+	if (strncmp(tag, "CREATE ", 7) != 0 || !created_object(trigdata->parsetree, &created))
 		PG_RETURN_NULL();
 	cur = ebr_current_edition();
 	initStringInfo(&lifted);
@@ -198,8 +337,7 @@ ebr_on_ddl_start(PG_FUNCTION_ARGS)
 	{
 		char	  **m = (char **) lfirst(lc);
 
-		if (ebr_qbool("SELECT current_query() ~* ($1 || regexp_replace($2, $3, $4, 'g') || $5)", 5,
-					  "(^|[^a-z0-9_$])", m[3], "([^a-zA-Z0-9_])", "\\\\\\1", "($|[^a-z0-9_$])"))
+		if (replaces_marker(&created, m))
 		{
 			ebr_set_internal(true);
 			ebr_exec(marker_drop_sql(m), 0);
@@ -342,6 +480,8 @@ ebr_on_ddl_end(PG_FUNCTION_ARGS)
 		}
 		kind = ebr_obj_kind(classid, objid);
 		nsp = ebr_obj_namespace(classid, objid);
+		if (tag != NULL && strncmp(tag, "CREATE ", 7) == 0 && classid != TypeRelationId)
+			refuse_marker_dependency(classid, objid);
 		/* ORA-38818 applies to non-editioned relations in any schema */
 		if (streq(kind, "table") || streq(kind, "materialized view") || streq(kind, "foreign table") || streq(kind, "index"))
 			(void) DirectFunctionCall1(ebr_check_noneditioned, ObjectIdGetDatum(objid));
@@ -550,6 +690,31 @@ ebr_on_sql_drop(PG_FUNCTION_ARGS)
 		else
 			ebr_raise("55000", NULL, "Switch to that edition with CALL ebr.set_edition(...).",
 					  "cannot drop %s %s from edition %s: it belongs to edition %s", kind, S(ident), cur, edition);
+	}
+	/*
+	 * Objects dropped by CASCADE: the version of an ancestor must not show through in the edition
+	 * they were dropped from either (R-14). From the root down, so that a marker also stands for
+	 * the editions below. "normal" leaves out the row types that go with a view.
+	 */
+	foreach(lc, ebr_qrows("SELECT l.schema_name, l.edition_name, d.object_type,"
+						  " CASE d.classid WHEN 'pg_proc'::regclass THEN 'proc' WHEN 'pg_class'::regclass THEN 'rel' ELSE 'type' END,"
+						  " coalesce(d.object_name, d.address_names[array_length(d.address_names, 1)]),"
+						  " CASE WHEN d.classid = 'pg_proc'::regclass"
+						  "      THEN coalesce(array_to_string(ARRAY(SELECT ebr._format_type(x::regtype::oid) FROM unnest(d.address_args) x), ', '), '')"
+						  "      ELSE '' END, d.classid::text"
+						  " FROM pg_catalog.pg_event_trigger_dropped_objects() d JOIN ebr.layer l ON l.layer_schema = d.schema_name"
+						  " WHERE NOT d.original AND d.normal AND l.layer_schema <> l.schema_name"
+						  "   AND d.object_type IN ('function', 'procedure', 'aggregate', 'view', 'type', 'domain')"
+						  " ORDER BY cardinality(ebr._chain(l.edition_name)), l.schema_name, 5, 6", 0))
+	{
+		char	  **r = (char **) lfirst(lc);
+		const char *kind = streq(r[2], "domain") ? "type" : r[2];
+		Oid			cv;
+		char	   *cv_ed;
+
+		if (ebr_editionable_has(r[0], ebr_kind_type(kind)) &&
+			ebr_visible_version(r[0], r[3], r[4], r[5], chain_tail(r[1]), &cv, &cv_ed))
+			ebr_add_marker(r[0], r[1], stroid(r[6]), cv, "dropped", NULL);
 	}
 	/* NONEDITIONABLE registry rows of dropped objects (directly or by cascade) */
 	ebr_qexec("DELETE FROM ebr.noneditionable n USING pg_event_trigger_dropped_objects() d"

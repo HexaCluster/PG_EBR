@@ -138,6 +138,7 @@ extern Datum ebr_before_drop_edition(PG_FUNCTION_ARGS);
 extern Datum ebr_trigger_for_alter(PG_FUNCTION_ARGS);
 extern Datum ebr_drop_trigger(PG_FUNCTION_ARGS);
 extern bool ebr_lookup_visible_version(Oid classid, Oid objid, Oid *visible);
+extern void ebr_refuse_marker_dependency(Oid classid, Oid objid);
 extern bool ebr_trigger_visible_here(Oid table, const char *trigger);
 extern Datum ebr_apply_use_grants_sql(PG_FUNCTION_ARGS);
 extern Datum ebr_refresh_defaults_sql(PG_FUNCTION_ARGS);

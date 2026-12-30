@@ -187,6 +187,7 @@ test session options; this is a test-only safeguard, not an extension setting.
 | `80` | Applying a crossedition trigger declared `UPDATE OF` columns, or that does not fire on `UPDATE` |
 | `81` | Applying in batches: skipped rows do not stop it, any orderable key type |
 | `82` | Row triggers on editioning views: DML in `WITH` clauses, mixed with direct DML, and deeply nested statements |
+| `83` | An object dropped in an edition, directly or by `CASCADE`, stays invisible there, also for the statements that name it |
 | `scripts/test_dump_restore.sh` | `pg_dump` then `pg_restore` into a new database; the restored database must behave identically |
 | `scripts/test_pg_upgrade.sh` | `pg_upgrade` from one PostgreSQL version to another; the upgraded database must behave identically. Run by hand: it needs both versions installed |
 

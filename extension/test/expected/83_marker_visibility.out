@@ -1,0 +1,253 @@
+-- R-14: an object dropped in an edition does not exist there, whichever way it was dropped, and
+-- whatever names it: the version of the parent edition never shows through.
+\i test/reset.sql
+-- Shared by every test file: start from a clean extension and a clean set of test schemas,
+-- then load the assertion helpers. Kept quiet so expected outputs stay short.
+\set ECHO none
+CREATE SCHEMA hr;
+CREATE SCHEMA
+CALL ebr.enable_editions('hr');
+CALL
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+CREATE FUNCTION
+CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS $$ SELECT 10 $$;
+CREATE FUNCTION
+CREATE VIEW v1 AS SELECT f() AS x;
+CREATE VIEW
+CREATE VIEW v2 AS SELECT x FROM v1;
+CREATE VIEW
+CREATE FUNCTION g(a int) RETURNS int LANGUAGE sql RETURN (SELECT x + a FROM v2);
+CREATE FUNCTION
+CREATE VIEW old_v AS SELECT 1 AS x;
+CREATE VIEW
+CREATE FUNCTION old_f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+CREATE FUNCTION
+CREATE TABLE t (id int, extra int);
+CREATE TABLE
+CREATE VIEW tv AS SELECT id FROM t;
+CREATE VIEW
+CALL ebr.create_edition('v2');
+CALL
+CALL ebr.create_edition('v3');
+CALL
+SET client_min_messages = warning;
+SET
+-- cascade: the dependents rebound to v2's version are dropped with it
+CALL ebr.set_edition('v2');
+CALL
+CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;
+CREATE FUNCTION
+SELECT ebr_test.eq(g(1), 3, 'dependents rebound in v2');
+              eq              
+------------------------------
+ ok: dependents rebound in v2
+(1 row)
+
+CALL ebr.set_edition('v3');
+CALL
+CREATE VIEW only_v3 AS SELECT f() AS y;
+CREATE VIEW
+CALL ebr.actualize('view', 'v2');
+CALL
+CALL ebr.set_edition('v2');
+CALL
+DROP FUNCTION f() CASCADE;
+DROP FUNCTION
+SELECT ebr_test.err('SELECT f()', '42883', 'v2: the function', 'does not exist');
+                                                          err                                                          
+-----------------------------------------------------------------------------------------------------------------------
+ ok: v2: the function [42883] function f() does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00904
+(1 row)
+
+SELECT ebr_test.err('SELECT * FROM v1', '42P01', 'v2: a view on it', 'does not exist');
+                                                          err                                                           
+------------------------------------------------------------------------------------------------------------------------
+ ok: v2: a view on it [42P01] relation "v1" does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00942
+(1 row)
+
+SELECT ebr_test.err('SELECT * FROM v2', '42P01', 'v2: a view on the view', 'does not exist');
+                                                             err                                                              
+------------------------------------------------------------------------------------------------------------------------------
+ ok: v2: a view on the view [42P01] relation "v2" does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00942
+(1 row)
+
+SELECT ebr_test.err('SELECT g(1)', '42883', 'v2: a SQL-standard function on the view', 'does not exist');
+                                                                         err                                                                         
+-----------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: v2: a SQL-standard function on the view [42883] function g(integer) does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00904
+(1 row)
+
+SELECT ebr_test.eq(f(1), 10, 'v2: the other overload is untouched');
+                   eq                    
+-----------------------------------------
+ ok: v2: the other overload is untouched
+(1 row)
+
+CALL ebr.set_edition('v3');
+CALL
+SELECT ebr_test.err('SELECT * FROM v2', '42P01', 'v3 inherits the drop', 'does not exist');
+                                                            err                                                             
+----------------------------------------------------------------------------------------------------------------------------
+ ok: v3 inherits the drop [42P01] relation "v2" does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00942
+(1 row)
+
+SELECT ebr_test.eq((SELECT string_agg(edition_name || ' ' || object_name, ', ' ORDER BY edition_name, object_name) FROM ebr.nonexistent), 'v2 f, v2 g, v2 v1, v2 v2', 'one marker for each object, in the first edition where it is missing');
+                                    eq                                    
+--------------------------------------------------------------------------
+ ok: one marker for each object, in the first edition where it is missing
+(1 row)
+
+CALL ebr.set_edition('ora$base');
+CALL
+SELECT ebr_test.eq(g(1), 2, 'the parent edition is untouched');
+                 eq                  
+-------------------------------------
+ ok: the parent edition is untouched
+(1 row)
+
+CALL ebr.set_edition('v2');
+CALL
+CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 3 $$;
+CREATE FUNCTION
+CREATE VIEW v1 AS SELECT f() AS x;
+CREATE VIEW
+SELECT ebr_test.eq((SELECT x FROM v1), 3, 'dropped objects can be created again');
+                    eq                    
+------------------------------------------
+ ok: dropped objects can be created again
+(1 row)
+
+-- a column dropped with its views
+ALTER TABLE t DROP COLUMN extra;
+ALTER TABLE
+CREATE OR REPLACE VIEW tv AS SELECT id, 2 AS ed FROM t;
+CREATE VIEW
+ALTER TABLE t ADD COLUMN c2 int;
+ALTER TABLE
+CREATE OR REPLACE VIEW tv AS SELECT id, 2 AS ed, c2 FROM t;
+CREATE VIEW
+ALTER TABLE t DROP COLUMN c2 CASCADE;
+ALTER TABLE
+SELECT ebr_test.err('SELECT * FROM tv', '42P01', 'v2: view dropped with a column', 'does not exist');
+                                                                 err                                                                  
+--------------------------------------------------------------------------------------------------------------------------------------
+ ok: v2: view dropped with a column [42P01] relation "tv" does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00942
+(1 row)
+
+CALL ebr.set_edition('ora$base');
+CALL
+SELECT ebr_test.eq((SELECT count(*)::int FROM tv), 0, 'the parent version of the view is kept');
+                     eq                     
+--------------------------------------------
+ ok: the parent version of the view is kept
+(1 row)
+
+-- a statement that names a dropped object does not find the parent version
+CALL ebr.set_edition('v2');
+CALL
+CALL ebr.drop_object('view', 'old_v');
+CALL
+CALL ebr.drop_object('function', 'old_f()');
+CALL
+SELECT ebr_test.err('CREATE VIEW n AS SELECT * FROM old_v', '42P01', 'view on a dropped view', 'does not exist');
+                                                err                                                
+---------------------------------------------------------------------------------------------------
+ ok: view on a dropped view [42P01] relation "old_v" does not exist | Oracle equivalent: ORA-00942
+(1 row)
+
+SELECT ebr_test.err('CREATE VIEW n AS SELECT old_f() AS x', '42883', 'view on a dropped function', 'does not exist');
+                                                  err                                                  
+-------------------------------------------------------------------------------------------------------
+ ok: view on a dropped function [42883] function old_f() does not exist | Oracle equivalent: ORA-00904
+(1 row)
+
+SELECT ebr_test.err('CREATE FUNCTION n() RETURNS int LANGUAGE sql RETURN (SELECT x FROM old_v)', '42P01', 'SQL-standard function on a dropped view', 'does not exist');
+                                                        err                                                         
+--------------------------------------------------------------------------------------------------------------------
+ ok: SQL-standard function on a dropped view [42P01] relation "old_v" does not exist | Oracle equivalent: ORA-00942
+(1 row)
+
+SELECT ebr_test.err('CREATE TABLE n AS SELECT * FROM old_v', '42P01', 'CREATE TABLE AS on a dropped view', 'does not exist');
+                                                                    err                                                                     
+--------------------------------------------------------------------------------------------------------------------------------------------
+ ok: CREATE TABLE AS on a dropped view [42P01] relation "old_v" does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00942
+(1 row)
+
+SELECT ebr_test.eq((SELECT count(*)::int FROM ebr.objects_ae WHERE object_name = 'n'), 0, 'nothing was created');
+           eq            
+-------------------------
+ ok: nothing was created
+(1 row)
+
+SELECT ebr_test.err('SELECT * FROM old_v', '42P01', 'the marker is still there', 'does not exist');
+                                                                err                                                                 
+------------------------------------------------------------------------------------------------------------------------------------
+ ok: the marker is still there [42P01] relation "old_v" does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00942
+(1 row)
+
+-- replacing a dropped object, with the overload and the type of object that count
+CREATE FUNCTION old_f(int) RETURNS int LANGUAGE sql AS $$ SELECT $1 $$;
+CREATE FUNCTION
+SELECT ebr_test.err('SELECT old_f()', '42883', 'another signature does not bring old_f() back', 'does not exist');
+                                                                          err                                                                           
+--------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: another signature does not bring old_f() back [42883] function old_f() does not exist | It was dropped in edition v2. Oracle equivalent: ORA-00904
+(1 row)
+
+CREATE FUNCTION old_f() RETURNS text LANGUAGE sql AS $$ SELECT 'new' $$;
+CREATE FUNCTION
+SELECT ebr_test.eq(old_f(), 'new', 'old_f() created again, with another type');
+                      eq                      
+----------------------------------------------
+ ok: old_f() created again, with another type
+(1 row)
+
+CREATE VIEW old_v AS SELECT 'new'::text AS x;
+CREATE VIEW
+SELECT ebr_test.eq((SELECT x FROM old_v), 'new', 'old_v created again, with another shape');
+                     eq                      
+---------------------------------------------
+ ok: old_v created again, with another shape
+(1 row)
+
+-- a view that has to be bound again, but uses another object dropped in the edition
+CALL ebr.set_edition('ora$base');
+CALL
+CREATE FUNCTION fa() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+CREATE FUNCTION
+CREATE FUNCTION fb() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
+CREATE FUNCTION
+CREATE VIEW vab AS SELECT fa() AS a, fb() AS b;
+CREATE VIEW
+CALL ebr.set_edition('v2');
+CALL
+CALL ebr.drop_object('function', 'fb()');
+CALL
+CREATE OR REPLACE FUNCTION fa() RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;
+CREATE FUNCTION
+SELECT ebr_test.err('SELECT * FROM vab', '55000', 'it is invalid in the edition', 'is invalid in edition v2');
+                                                                                                             err                                                                                                             
+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: it is invalid in the edition [55000] view "vab" is invalid in edition v2 | It could not be re-bound after a dependency changed: function fb() does not exist. Redefine it in this edition. Oracle equivalent: ORA-04063
+(1 row)
+
+SELECT ebr_test.err('CREATE VIEW n AS SELECT * FROM vab', '55000', 'and cannot be used by a new view', 'is invalid in edition v2');
+                                                         err                                                         
+---------------------------------------------------------------------------------------------------------------------
+ ok: and cannot be used by a new view [55000] relation "vab" is invalid in edition v2 | Oracle equivalent: ORA-04063
+(1 row)
+
+CREATE FUNCTION fb() RETURNS int LANGUAGE sql AS $$ SELECT 2 $$;
+CREATE FUNCTION
+CREATE VIEW vab AS SELECT fa() AS a, fb() AS b;
+CREATE VIEW
+SELECT ebr_test.eq((SELECT a + b FROM vab), 4, 'until it is defined again');
+              eq               
+-------------------------------
+ ok: until it is defined again
+(1 row)
+
+RESET search_path;
+RESET

@@ -84,7 +84,7 @@ CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER x BEFORE INSERT
 
 | Event | Work |
 |---|---|
-| `ddl_command_start` | Snapshot of the objects in all child layers (to tell new objects from replaced ones, and to catch `ALTER ... SET SCHEMA`). For `CREATE` statements, lift the current edition's markers whose names appear in the statement (section 5). |
+| `ddl_command_start` | Snapshot of the objects in all child layers (to tell new objects from replaced ones, and to catch `ALTER ... SET SCHEMA`). For `CREATE` statements, lift the current edition's marker that the created object replaces (section 5). |
 | `ddl_command_end` | For each object the statement created or changed: |
 | | **Editioned object outside the current edition's layer:** refused (D-006). Rejecting is safe because the error aborts the whole statement, which also rolls back an accidental `CREATE OR REPLACE` of an ancestor's version. |
 | | **Non-editioned object (table, sequence, materialized view, foreign table) created in a child layer:** moved to the base schema with `ALTER ... SET SCHEMA`; indexes and owned sequences move with their table (D-007). Kinds Oracle has no equivalent for are refused in a child layer. |
@@ -93,7 +93,7 @@ CALL ebr.create_crossedition_trigger('forward', $$CREATE TRIGGER x BEFORE INSERT
 | | **`CREATE TRIGGER` on a table of an enabled schema:** becomes a trigger version (section 7). |
 | | **Function used by a crossedition trigger:** re-pinned (section 8). |
 | | **Lifted markers the statement did not replace:** put back. |
-| `sql_drop` | **Drop of an inherited object:** refused, with a hint to use `ebr.drop_object`. **Drop of an object actual in the current edition that an ancestor also has:** leaves a marker. **Cascaded drops** (a dropped table, a dropped column with `CASCADE`): only clean the registry. |
+| `sql_drop` | **Drop of an inherited object:** refused, with a hint to use `ebr.drop_object`. **Drop of an object actual in the current edition that an ancestor also has:** leaves a marker. **Cascaded drops** (`DROP ... CASCADE`, a dropped table or column): clean the registry, and leave a marker for each object an ancestor also has, in the edition it was dropped from. |
 
 When pg_ebr runs DDL of its own, it sets the transaction-local flag `ebr.internal = on`, and the three handlers return immediately. The same flag, set with `PGOPTIONS`, lets `pg_restore` replay a dump.
 
@@ -108,7 +108,7 @@ When pg_ebr runs DDL of its own, it sets the transaction-local flag `ebr.interna
 | Type | Shell type | `type "t" is only a shell` (42704, L-04) |
 
 - Markers are recorded in `ebr.nonexistent`.
-- A later `CREATE` of the same name in that edition works normally. `ddl_command_start` lifts markers whose name appears in the statement, and `ddl_command_end` restores any marker the statement did not re-create.
+- A later `CREATE` of the same name in that edition works normally. `ddl_command_start` lifts the marker with the name (and, for a routine, the argument types) of the created object, taken from the parsed statement, and `ddl_command_end` restores it if the statement did not re-create the object. A new view or SQL-standard routine that names an object dropped or invalid in the edition was bound to its marker, and is refused.
 - Dropping an object that is actual in an edition also leaves a marker when an ancestor has the object, so the ancestor's version never shows through again (verified on Oracle).
 
 The same mechanism, with status `invalid`, records a dependent that could not be rebound (section 6). The marker raises "is invalid in edition ...", and redefining the object lifts it.

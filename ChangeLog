@@ -69,10 +69,9 @@ Known problems:
   - ebr.enable_editions() fails when a partitioned table of the schema has
     a row trigger, and row triggers on the editioning view of a
     partitioned table raise an error.
-  - After DROP ... CASCADE in a child edition, the dependent objects
-    dropped by the cascade show their parent version again. A view created
-    on an object dropped in the edition is bound to the parent version
-    instead of being refused.
+  - When an object is dropped in an edition, the inherited views and
+    SQL-standard functions that use it keep working there with its parent
+    version, Oracle makes them invalid.
   - Redefining a type in an edition does not give new versions of the
     functions that have it as argument.
   - INSTEAD OF triggers and comments are not copied with an inherited
