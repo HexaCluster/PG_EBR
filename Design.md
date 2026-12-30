@@ -201,6 +201,7 @@ With `ebr.hooks = off`, the event triggers underneath stay in force as the safet
 - `DROP TRIGGER t ON tab` with a logical name becomes `ebr.drop_trigger` (`IF EXISTS` included). Physical names still go through the event triggers.
 - `ALTER TABLE tab ENABLE / DISABLE TRIGGER t` is translated to the current edition's physical trigger, actualizing an inherited version first (Oracle R-12, E06 6.5).
 - `ALTER FUNCTION / PROCEDURE`, `ALTER VIEW`, `COMMENT ON`, `ALTER ... OWNER TO` and `GRANT / REVOKE` resolve their target first. An inherited editioned object is actualized into the current edition, and the original statement then runs against the copy.
+- `GRANT / REVOKE ... ON ALL ... IN SCHEMA S` is replaced by the list of the objects of `S` that the current edition sees, because PostgreSQL would only find the root versions, in `S` itself. An inherited object is actualized only when the statement changes its privileges, so that a grant repeated by a deployment script does not copy the whole schema. Tables and sequences are shared: their privileges are too.
 - A schema-qualified `GRANT` / `REVOKE` that names another edition's version is refused, because the change would leak into that edition.
 
 **post_parse_analyze hook (R-10)**

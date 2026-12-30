@@ -81,6 +81,7 @@ CREATE EXTENSION pg_ebr;
 - **Hooks** (two existing PostgreSQL hooks, on by default, `ebr.hooks`):
   - `DROP TRIGGER t ON tab` and `ALTER TABLE tab ENABLE / DISABLE TRIGGER t` work with the trigger's own name, for the session's edition.
   - `ALTER FUNCTION`, `ALTER VIEW`, `COMMENT ON`, `OWNER TO` and `GRANT` / `REVOKE` on an object inherited from a parent edition first give the current edition its own copy, as Oracle does.
+  - `GRANT` / `REVOKE ... ON ALL TABLES | FUNCTIONS | PROCEDURES | ROUTINES IN SCHEMA app` act on the objects that the current edition sees. An inherited object is copied only when the statement changes its privileges.
   - Schema-qualified references (`app.get_phone()`, `app.employees`, `CALL app.add_employee(...)`) resolve to the session's edition, as in Oracle.
 
 `SET ebr.hooks = off` (superuser) switches the hooks off. The event triggers underneath then refuse changes to inherited objects instead of copying them, and schema-qualified names mean the root edition.
@@ -192,8 +193,11 @@ test session options; this is a test-only safeguard, not an extension setting.
 | `85` | Implicit actualization keeps the owner, and is refused to a user who does not own the source |
 | `86` | The `search_path` pinned on a crossedition trigger function cannot be removed |
 | `87` | A shared aggregate cannot use an editioned function |
-| `88` | Actualization of range types, and its refusal for aggregates |
+| `88` | Actualization of range types |
 | `89` | The registry changed by another session during a `REPEATABLE READ` transaction, or while the backend loads its cache |
+| `90` | Partitioned tables: versions, partitions with a disabled trigger, editioning views and crossedition triggers |
+| `91` | Aggregates: copies, redefined functions, qualified and window calls, drops |
+| `92` | `GRANT` / `REVOKE ... ON ALL ... IN SCHEMA` in a child edition |
 | `scripts/test_dump_restore.sh` | `pg_dump` then `pg_restore` into a new database; the restored database must behave identically |
 | `scripts/test_pg_upgrade.sh` | `pg_upgrade` from one PostgreSQL version to another; the upgraded database must behave identically. Run by hand: it needs both versions installed |
 

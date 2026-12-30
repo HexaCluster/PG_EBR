@@ -20,16 +20,21 @@ Editions and sessions:
 
 Editioned objects:
 
-  - Views, functions, procedures and types are editioned with the native
-    statements: CREATE OR REPLACE and DROP act on the edition of the
-    session, unchanged objects are inherited from the parent edition.
+  - Views, functions, procedures, aggregates and types are editioned with
+    the native statements: CREATE OR REPLACE and DROP act on the edition
+    of the session, unchanged objects are inherited from the parent
+    edition.
   - ALTER, COMMENT, OWNER TO and GRANT / REVOKE on an inherited function
     or view first give the edition its own copy, ebr.actualize() does it
     explicitly.
-  - Views and SQL-standard functions that depend on a redefined object
-    are bound again to its new version. Cached plans are refreshed.
-  - Schema-qualified references to functions, procedures and views follow
-    the edition of the session.
+  - Views, SQL-standard functions and aggregates that depend on a
+    redefined object are bound again to its new version. Cached plans are
+    refreshed.
+  - Schema-qualified references to functions, procedures, aggregates and
+    views follow the edition of the session.
+  - GRANT and REVOKE ON ALL TABLES, FUNCTIONS, PROCEDURES or ROUTINES IN
+    SCHEMA act on the objects that the current edition sees, for that
+    edition only.
   - An explicit reference to the schema of an edition is refused from an
     edition that does not descend from it (ORA-38802).
   - ebr.create_noneditionable() creates an object that is the same in
@@ -42,7 +47,8 @@ Triggers and editioning views:
 
   - Each edition has its own version of a trigger. The edition is checked
     in C from a cache, for less than 0.1 microsecond per row on bulk
-    inserts.
+    inserts. Partitioned tables are supported, a trigger can be disabled
+    on some partitions.
   - Editioning views with ebr.create_editioning_view(), read-only mode
     per edition, and row triggers that only fire for DML through the view.
   - Forward and reverse crossedition triggers with
@@ -69,19 +75,16 @@ Dictionary, tools and packaging:
 
 Known problems:
 
-  - ebr.enable_editions() fails when a partitioned table of the schema has
-    a row trigger, and row triggers on the editioning view of a
-    partitioned table raise an error.
   - When an object is dropped in an edition, the inherited views and
     SQL-standard functions that use it keep working there with its parent
     version, Oracle makes them invalid.
   - Redefining a type in an edition does not give new versions of the
     functions that have it as argument.
   - INSTEAD OF triggers and comments are not copied with an inherited
-    view. Aggregates, and range types with a canonical function, can not
-    be copied.
-  - GRANT and REVOKE ON ALL ... IN SCHEMA only reach the root edition, use
-    the schemas of the editions too.
+    view. Range types with a canonical function can not be copied.
+  - ALTER DEFAULT PRIVILEGES IN SCHEMA does not apply to the objects
+    created in a child edition, a new version keeps the privileges of the
+    one it replaces.
   - A USE grant is not removed by DROP ROLE, call ebr.revoke_use() first.
 
 See the limitations in README.md and Design.md for what is not covered:

@@ -1802,13 +1802,166 @@ crossedition_function_reference(ObjectType objtype, Node *object)
 	return addr.objectId;
 }
 
-static void
+/* An object that GRANT ... ON ALL ... IN SCHEMA reaches in the current edition. */
+#define GRANT_LAYERS_SQL \
+	"WITH l AS (SELECT l.layer_schema, c.i FROM ebr.layer l" \
+	"            JOIN unnest(ebr._chain($2)) WITH ORDINALITY c(ed, i) ON c.ed = l.edition_name WHERE l.schema_name = $1::name" \
+	"           UNION ALL" \
+	"           SELECT $1::name, 1 WHERE NOT EXISTS (SELECT 1 FROM ebr.enabled_schema WHERE schema_name = $1::name))"
+#define GRANT_ROUTINES_SQL \
+	GRANT_LAYERS_SQL \
+	" SELECT oid::text FROM (" \
+	"  SELECT DISTINCT ON (p.proname, ebr._argtypes(p.oid)) p.oid, p.prokind, p.proname" \
+	"  FROM l JOIN pg_catalog.pg_namespace n ON n.nspname = l.layer_schema JOIN pg_catalog.pg_proc p ON p.pronamespace = n.oid" \
+	"  ORDER BY p.proname, ebr._argtypes(p.oid), l.i) x" \
+	" WHERE CASE $3 WHEN 'procedure' THEN prokind = 'p' WHEN 'function' THEN prokind <> 'p' ELSE true END" \
+	"   AND NOT ebr._is_marker('pg_proc'::regclass, oid) ORDER BY oid"
+#define GRANT_RELATIONS_SQL \
+	GRANT_LAYERS_SQL \
+	" SELECT oid::text FROM (" \
+	"  SELECT DISTINCT ON (c.relname) c.oid" \
+	"  FROM l JOIN pg_catalog.pg_namespace n ON n.nspname = l.layer_schema JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid" \
+	"  WHERE c.relkind IN ('r', 'v', 'm', 'f', 'p') ORDER BY c.relname, l.i) x" \
+	" WHERE NOT ebr._is_marker('pg_class'::regclass, oid) ORDER BY oid"
+
+/*
+ * Would the statement change the privileges of an object? Only asked for an inherited object, that
+ * would have to be copied first: the grants that are already there are no reason for a copy.
+ */
+static bool
+grant_changes_object(GrantStmt *stmt, Oid classid, Oid objid)
+{
+	List	   *privs = NIL;
+	List	   *grantees = NIL;
+	ListCell   *lc;
+
+	foreach(lc, stmt->privileges)
+	{
+		AccessPriv *p = (AccessPriv *) lfirst(lc);
+
+		if (p->cols != NIL || p->priv_name == NULL)
+			return true;
+		privs = lappend(privs, upper_ascii(p->priv_name));
+	}
+	foreach(lc, stmt->grantees)
+	{
+		RoleSpec   *role = (RoleSpec *) lfirst(lc);
+
+		grantees = lappend(grantees, psprintf("%u", role->roletype == ROLESPEC_PUBLIC ? ACL_ID_PUBLIC : get_rolespec_oid(role, false)));
+	}
+	return ebr_qbool("WITH o AS (SELECT coalesce(proacl, acldefault('f', proowner)) AS acl, acldefault('f', proowner) AS def, proowner AS owner"
+					 "            FROM pg_catalog.pg_proc WHERE $1::oid = 'pg_proc'::regclass AND oid = $2::oid"
+					 "           UNION ALL"
+					 "           SELECT coalesce(relacl, acldefault('r', relowner)), acldefault('r', relowner), relowner"
+					 "            FROM pg_catalog.pg_class WHERE $1::oid = 'pg_class'::regclass AND oid = $2::oid),"
+					 " p AS (SELECT DISTINCT x.privilege_type AS priv FROM o, aclexplode(o.def) x"
+					 "        WHERE x.grantee = o.owner AND ($3 IS NULL OR x.privilege_type = ANY (" EBR_SPLIT("$3") ")))"
+					 " SELECT EXISTS (SELECT 1 FROM p, o, unnest(" EBR_SPLIT("$4") ") g"
+					 "  WHERE $5::boolean <> EXISTS (SELECT 1 FROM aclexplode(o.acl) x"
+					 "         WHERE x.grantee = g::oid AND x.privilege_type = p.priv AND (x.is_grantable OR NOT $6::boolean)))",
+					 6, psprintf("%u", classid), psprintf("%u", objid), privs != NIL ? ebr_array_arg(privs) : NULL,
+					 ebr_array_arg(grantees), stmt->is_grant ? "true" : "false", stmt->grant_option ? "true" : "false");
+}
+
+/*
+ * GRANT / REVOKE ... ON ALL TABLES | FUNCTIONS | PROCEDURES | ROUTINES IN SCHEMA app. PostgreSQL only
+ * looks in that schema, where the versions of the root edition are. Replace it with the list of the
+ * objects that the current edition sees; as for a GRANT on one object, an inherited version is
+ * copied into the edition first. Returns false when there is nothing to do.
+ */
+static bool
+route_grant_all(GrantStmt *stmt)
+{
+	bool		relations = stmt->objtype == OBJECT_TABLE;
+	Oid			classid = relations ? RelationRelationId : ProcedureRelationId;
+	char	   *cur;
+	List	   *objects = NIL;
+	ListCell   *lc;
+	bool		expand = false;
+
+	if (!relations && stmt->objtype != OBJECT_FUNCTION && stmt->objtype != OBJECT_PROCEDURE && stmt->objtype != OBJECT_ROUTINE)
+		return true;			/* sequences are shared */
+	cur = ebr_current_edition();
+	foreach(lc, stmt->objects)
+	{
+		char	   *layer = ebr_layer_of(strVal(lfirst(lc)), cur);
+
+		(void) get_namespace_oid(strVal(lfirst(lc)), false);
+		if (layer != NULL && strcmp(layer, strVal(lfirst(lc))) != 0 &&
+			ebr_qbool("SELECT EXISTS (SELECT 1 FROM ebr.enabled_schema WHERE schema_name = $1::name)", 1, strVal(lfirst(lc))))
+			expand = true;
+	}
+	if (!expand)
+		return true;			/* the root edition, or schemas without editions */
+	foreach(lc, stmt->objects)
+	{
+		char	   *schema = strVal(lfirst(lc));
+		List	   *oids = relations ? ebr_qlist(GRANT_RELATIONS_SQL, 2, schema, cur) :
+			ebr_qlist(GRANT_ROUTINES_SQL, 3, schema, cur,
+					  stmt->objtype == OBJECT_PROCEDURE ? "procedure" : stmt->objtype == OBJECT_FUNCTION ? "function" : "routine");
+		ListCell   *lo;
+
+		foreach(lo, oids)
+		{
+			Oid			objid = (Oid) strtoul((char *) lfirst(lo), NULL, 10);
+
+			if (ebr_is_editioned(classid, objid))
+			{
+				char	   *target = ebr_layer_of(schema, cur);
+				const char *cls;
+				char	   *name;
+				char	   *args;
+
+				if (strcmp(ebr_obj_namespace(classid, objid), target) != 0)
+				{
+					Oid			copy;
+
+					/* the copy of another object can already have brought this one along */
+					ebr_identity(classid, objid, &cls, &name, &args);
+					copy = ebr_find_in_layer(target, cls, name, args);
+					if (!OidIsValid(copy))
+					{
+						if (!grant_changes_object(stmt, classid, objid))
+							continue;
+						actualize_if_inherited(classid, objid);
+						copy = ebr_find_in_layer(target, cls, name, args);
+						if (!OidIsValid(copy))
+							elog(ERROR, "pg_ebr: no copy of object %u in %s", objid, target);
+					}
+					objid = copy;
+				}
+			}
+			if (relations)
+				objects = lappend(objects, makeRangeVar(get_namespace_name(get_rel_namespace(objid)), get_rel_name(objid), -1));
+			else
+			{
+				ObjectWithArgs *owa = makeNode(ObjectWithArgs);
+				Oid		   *argtypes;
+				int			nargs;
+
+				(void) get_func_signature(objid, &argtypes, &nargs);
+				owa->objname = list_make2(makeString(get_namespace_name(get_func_namespace(objid))), makeString(get_func_name(objid)));
+				for (int i = 0; i < nargs; i++)
+					owa->objargs = lappend(owa->objargs, makeTypeNameFromOid(argtypes[i], -1));
+				objects = lappend(objects, owa);
+			}
+		}
+	}
+	stmt->targtype = ACL_TARGET_OBJECT;
+	stmt->objects = objects;
+	return objects != NIL;
+}
+
+/* Returns false when the statement has nothing to change. */
+static bool
 route_grant(GrantStmt *stmt)
 {
 	ListCell   *lc;
 
+	if (stmt->targtype == ACL_TARGET_ALL_IN_SCHEMA)
+		return route_grant_all(stmt);
 	if (stmt->targtype != ACL_TARGET_OBJECT)
-		return;
+		return true;
 	foreach(lc, stmt->objects)
 	{
 		Node	   *obj = (Node *) lfirst(lc);
@@ -1851,7 +2004,7 @@ route_grant(GrantStmt *stmt)
 					break;
 				}
 			default:
-				return;
+				return true;
 		}
 		if (!OidIsValid(objid))
 			continue;
@@ -1860,6 +2013,7 @@ route_grant(GrantStmt *stmt)
 		else
 			actualize_if_inherited(classid, objid);
 	}
+	return true;
 }
 
 static void
@@ -1956,7 +2110,12 @@ ebr_ProcessUtility(PlannedStmt *pstmt, const char *queryString, bool readOnlyTre
 					break;
 				}
 			case T_GrantStmt:
-				route_grant((GrantStmt *) parsetree);
+				if (!route_grant((GrantStmt *) parsetree))
+				{
+					if (qc)
+						SetQueryCompletion(qc, ((GrantStmt *) parsetree)->is_grant ? CMDTAG_GRANT : CMDTAG_REVOKE, 0);
+					return;
+				}
 				break;
 			case T_CreateTrigStmt:
 				if (handle_create_ev_trigger((CreateTrigStmt *) parsetree))
