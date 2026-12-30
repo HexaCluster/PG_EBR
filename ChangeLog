@@ -1,8 +1,9 @@
-2026-12-30: Version 0.1.0
+2026-12-30: Version 1.0.0
 
 This is the first public release of pg_ebr, Oracle Edition-Based
-Redefinition (EBR) for PostgreSQL. It is experimental: test it with your
-application before relying on it. PostgreSQL 18 and 19 are supported.
+Redefinition (EBR) for PostgreSQL. PostgreSQL 18 and 19 are supported.
+See the known problems below, and test it with your application before
+using it in production.
 
 Editions and sessions:
 
@@ -59,7 +60,7 @@ Dictionary, tools and packaging:
     ebr.after_restore(). ebr.prepare_uninstall() prepares DROP EXTENSION.
   - Ordinary schema owners can work in the editions, superuser is only
     required to install the extension.
-  - 42 regression tests, including Oracle's classic upgrade example
+  - 44 regression tests, including Oracle's classic upgrade example
     replayed by two concurrent sessions and compared with the rows
     returned by Oracle Database 23ai Free, and GitHub Actions running them
     with PostgreSQL 18 and 19.

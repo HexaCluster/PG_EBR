@@ -393,7 +393,7 @@ The USE check itself is per edition: USE on a child does not cover its parent (v
 
 **Test runs.** `scripts/build_and_test.sh` builds and installs the extension, runs the suite with the library loaded in every session, then runs the dump / restore test. The same script runs in CI (`.github/workflows/ci.yml`) for every pull request and every push to `main`, on PostgreSQL 18 and 19; its exit status is the check result.
 
-**Sources.** `extension/pg_ebr.c`, `ebr_common.c`, `ebr_editions.c`, `ebr_objects.c` and `ebr_triggers.c` are the C library. `extension/src/*.sql` is assembled in name order into `sql/pg_ebr--0.1.0.sql`:
+**Sources.** `extension/pg_ebr.c`, `ebr_common.c`, `ebr_editions.c`, `ebr_objects.c` and `ebr_triggers.c` are the C library. `extension/src/*.sql` is assembled in name order into `sql/pg_ebr--1.0.0.sql`:
 
 | File | Contents |
 |---|---|

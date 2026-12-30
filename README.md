@@ -8,7 +8,7 @@ pg_ebr lets several versions of an application's database code (views, functions
 - a C library (`pg_ebr.so`) that holds all of the logic: the per-row hot path, the hooks, and every function and procedure of the editioning logic (the SQL install script only creates tables, views, policies and the C declarations);
 - standard `CREATE EXTENSION pg_ebr`.
 
-> **Status:** version 0.1.0, experimental. Built and tested on PostgreSQL 18 and 19 (18.7 and 19.0). The Oracle reference behaviour was verified on Oracle Database 23ai Free.
+> **Status:** version 1.0.0, first public release. The known problems are listed in the [ChangeLog](ChangeLog): test it with your application before using it in production. Built and tested on PostgreSQL 18 and 19 (18.7 and 19.0). The Oracle reference behaviour was verified on Oracle Database 23ai Free.
 
 ## Why
 
@@ -56,7 +56,7 @@ See [Design.md](Design.md) for the full design.
 
 ```sh
 cd extension
-make                 # builds pg_ebr.so and assembles sql/pg_ebr--0.1.0.sql from src/*.sql
+make                 # builds pg_ebr.so and assembles sql/pg_ebr--1.0.0.sql from src/*.sql
 sudo make install
 ```
 

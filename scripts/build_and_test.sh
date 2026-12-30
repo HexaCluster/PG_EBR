@@ -28,7 +28,7 @@ BUILD_LOG="$LOGDIR/build_$STAMP.log"
   fi
   grep -iE "warning|error" "$BUILD_LOG" | grep -v "^gcc" || true
   [ -f pg_ebr.so ] || { echo "BUILD FAILED: pg_ebr.so missing"; exit 2; }
-  [ -f "sql/pg_ebr--0.1.0.sql" ] || { echo "BUILD FAILED: install SQL missing"; exit 2; }
+  [ -f "sql/pg_ebr--1.0.0.sql" ] || { echo "BUILD FAILED: install SQL missing"; exit 2; }
   # sudo resets PATH: install with the same pg_config the build used
   if ! sudo make -s install PG_CONFIG="$(command -v pg_config)" >>"$BUILD_LOG" 2>&1; then
     cat "$BUILD_LOG"
