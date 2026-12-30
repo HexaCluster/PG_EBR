@@ -31,6 +31,8 @@ jobs:
   test:
     name: Build and test (PostgreSQL ${{ matrix.pg }})
     runs-on: ubuntu-24.04
+    # a run takes about one minute; the default limit is six hours
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -39,11 +41,25 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install PostgreSQL ${{ matrix.pg }} with server headers
+        timeout-minutes: 12
         run: |
-          sudo apt-get update -qq
+          # A package mirror can stall for a very long time: give up on a slow attempt and retry.
+          # Only downloads are interrupted, never dpkg.
+          retry() {
+            for attempt in 1 2 3; do
+              if sudo timeout --kill-after=10 120 "$@"; then return 0; fi
+              echo "::warning::attempt $attempt failed or took more than 120 s: $*"
+              sleep 5
+            done
+            return 1
+          }
+          packages="postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }}"
+          retry apt-get update -qq
+          retry apt-get install -y -qq --download-only postgresql-common
           sudo apt-get install -y -qq postgresql-common
-          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y -qq postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }}
+          retry /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          retry apt-get install -y -qq --download-only $packages
+          sudo apt-get install -y -qq $packages
 
       - name: Keep only the PostgreSQL ${{ matrix.pg }} cluster and start it
         run: |
