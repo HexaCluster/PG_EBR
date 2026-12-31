@@ -256,7 +256,7 @@ The known problems of the current version are listed in the [ChangeLog](ChangeLo
 
 - Schema-qualified references follow the edition for functions, procedures and views; types and casts not yet.
 - Not available on managed PostgreSQL services (custom C extensions required).
-- Row triggers on editioning views cannot have `WHEN` conditions, be constraint triggers or use transition tables.
+- Row triggers on editioning views cannot have `WHEN` conditions, be constraint triggers or use transition tables. Their function must be written in a procedural language: a function written in C, built-in ones such as `tsvector_update_trigger()` included, is refused.
 - `FOLLOWS` / `PRECEDES` are fixed when the following trigger is created. If the target is later redefined with a different order in a child edition, redefine the follower there too.
 - A NONEDITIONABLE object is replaced with its schema-qualified name from a child edition (`CREATE OR REPLACE FUNCTION app.f() ...`).
 - Dropping a column that old-edition views still use needs `CASCADE`. Retire the old edition first.

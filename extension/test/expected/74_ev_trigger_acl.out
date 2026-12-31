@@ -77,5 +77,47 @@ SELECT ebr_test.eq((SELECT count(*) FROM app.log_)::int, 1,
  ok: authorized wrapper executes the victim function
 (1 row)
 
+-- A function written in C is refused, when the trigger is created and when a wrapper attached by
+-- hand fires.  It would be called with the row and the relation of the view, and
+-- unique_key_recheck() crashed the backend there.
+SET ROLE regress_ebr_app;
+SET
+SELECT ebr_test.err($$CREATE TRIGGER c_view AFTER INSERT ON app.ev FOR EACH ROW EXECUTE FUNCTION unique_key_recheck()$$,
+  '0A000', 'built-in C function refused for a trigger on an editioning view', 'written in C');
+                                                                                        err                                                                                         
+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: built-in C function refused for a trigger on an editioning view [0A000] function unique_key_recheck is written in C and cannot be used for a row trigger on an editioning view
+(1 row)
+
+SELECT ebr_test.err($$CREATE TRIGGER c_view BEFORE UPDATE ON app.ev FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()$$,
+  '0A000', 'the same for a BEFORE UPDATE trigger', 'written in C');
+                                                                                   err                                                                                   
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: the same for a BEFORE UPDATE trigger [0A000] function suppress_redundant_updates_trigger is written in C and cannot be used for a row trigger on an editioning view
+(1 row)
+
+CREATE TRIGGER c_base AFTER INSERT ON app.base FOR EACH ROW
+  EXECUTE FUNCTION ebr._ev_trigger('unique_key_recheck()');
+CREATE TRIGGER
+SELECT ebr_test.err($$INSERT INTO app.ev VALUES (3)$$,
+  '0A000', 'C function refused when a wrapper attached by hand fires', 'written in C');
+                                                                                      err                                                                                      
+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ ok: C function refused when a wrapper attached by hand fires [0A000] function unique_key_recheck() is written in C and cannot be used for a row trigger on an editioning view
+(1 row)
+
+DROP TRIGGER c_base ON app.base;
+DROP TRIGGER
+INSERT INTO app.ev VALUES (4);
+INSERT 0 1
+RESET ROLE;
+RESET
+SELECT ebr_test.eq((SELECT string_agg(id::text, ',' ORDER BY id) FROM app.base), '2,4',
+  'the refused insert stored nothing, the next one works');
+                            eq                             
+-----------------------------------------------------------
+ ok: the refused insert stored nothing, the next one works
+(1 row)
+
 RESET search_path;
 RESET
