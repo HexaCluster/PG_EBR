@@ -95,13 +95,45 @@ physical_trigger_name(const char *name, const char *edition, const char *kind)
 	return v;
 }
 
-/* 1-based position of needle in s, 0 when absent (position(needle IN s)) */
+/*
+ * 1-based position of the first needle in s that is outside string constants, quoted identifiers
+ * and parentheses, 0 when there is none.  The text comes from pg_get_triggerdef(): constants and
+ * identifiers double their quote character, and the WHEN condition is the only parenthesized part
+ * before EXECUTE FUNCTION.  A keyword of the definition that only appears in a name, in a constant
+ * or inside the WHEN condition is therefore never taken for the keyword itself.
+ */
 static int
-pos(const char *s, const char *needle)
+top_pos(const char *s, const char *needle)
 {
-	const char *p = strstr(s, needle);
+	size_t		n = strlen(needle);
+	int			depth = 0;
 
-	return p ? (int) (p - s) + 1 : 0;
+	for (const char *p = s; *p != '\0'; p++)
+	{
+		if (*p == '\'' || *p == '"')
+		{
+			char		q = *p;
+
+			for (p++; *p != '\0'; p++)
+			{
+				if (*p != q)
+					continue;
+				if (p[1] != q)
+					break;
+				p++;
+			}
+			if (*p == '\0')
+				return 0;
+			continue;
+		}
+		if (depth == 0 && strncmp(p, needle, n) == 0)
+			return (int) (p - s) + 1;
+		if (*p == '(')
+			depth++;
+		else if (*p == ')' && depth > 0)
+			depth--;
+	}
+	return 0;
 }
 
 /* Length of "ebr.trigger_fires(<digits>)" at s, or 0. */
@@ -146,12 +178,12 @@ versioned_triggerdef(Oid trigger, const char *physical, const char *version)
 	if (strncmp(def, prefix, strlen(prefix)) != 0)
 		ebr_raise("XX000", NULL, NULL, "unexpected trigger definition: %s", def);
 	rest = def + strlen(prefix);
-	each = pos(rest, " FOR EACH ");
+	each = top_pos(rest, " FOR EACH ");
 	if (each == 0)
 		ebr_raise("XX000", NULL, NULL, "unexpected trigger definition: %s", def);
 	tail = pstrdup(rest + each - 1);
-	exec = pos(tail, " EXECUTE FUNCTION ");
-	when = pos(tail, " WHEN (");
+	exec = top_pos(tail, " EXECUTE FUNCTION ");
+	when = top_pos(tail, " WHEN (");
 	/*
 	 * Drop any dispatch condition carried over from the version this one is copied from
 	 * (pg_get_triggerdef prints the combined condition with an extra pair of parentheses, so the
@@ -179,8 +211,8 @@ versioned_triggerdef(Oid trigger, const char *physical, const char *version)
 				}
 			}
 		}
-		exec = pos(tail, " EXECUTE FUNCTION ");
-		when = pos(tail, " WHEN (");
+		exec = top_pos(tail, " EXECUTE FUNCTION ");
+		when = top_pos(tail, " WHEN (");
 	}
 	if (exec == 0)
 		ebr_raise("XX000", NULL, NULL, "unexpected trigger definition: %s", def);
