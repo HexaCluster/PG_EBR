@@ -273,3 +273,16 @@ The known problems of the current version are listed in the [ChangeLog](ChangeLo
 | `scripts/` | `build_and_test.sh`, `accept.sh`, `test_dump_restore.sh`, `test_pg_upgrade.sh` |
 | `bench/` | Benchmarks: trigger dispatch, editioning operations |
 | `Design.md` | Design and implementation notes |
+
+## [Authors](#authors)
+
+- Avinash Vallapru
+- Gilles Darold
+
+## [License](#license)
+
+This extension is free software distributed under the PostgreSQL
+License.
+
+    Copyright (c) 2026 Hexacluster Corp.
+
