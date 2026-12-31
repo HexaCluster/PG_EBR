@@ -44,6 +44,7 @@ extern char *ebr_array_arg(List *items);
 extern void ebr_internal_init(void);
 extern void ebr_set_internal(bool on);
 extern bool ebr_in_internal(void);
+extern bool ebr_ev_trigger_function_ok(Oid function);
 extern char *ebr_save_internal(void);
 extern void ebr_restore_internal(const char *saved);
 

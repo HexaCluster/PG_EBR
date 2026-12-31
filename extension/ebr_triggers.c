@@ -1254,6 +1254,10 @@ ebr_create_ev_trigger(PG_FUNCTION_ARGS)
 	if (!OidIsValid(function) ||
 		object_aclcheck(ProcedureRelationId, function, GetUserId(), ACL_EXECUTE) != ACLCHECK_OK)
 		ebr_raise("42501", NULL, NULL, "permission denied for function %s", S(get_func_name(function)));
+	if (!ebr_ev_trigger_function_ok(function))
+		ebr_raise("0A000", NULL, "Use a function written in a procedural language such as PL/pgSQL.",
+				  "function %s is written in C and cannot be used for a row trigger on an editioning view",
+				  S(get_func_name(function)));
 	ebr_registry_write_on();
 	initStringInfo(&ev);
 	if (events & 4)

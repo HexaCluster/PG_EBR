@@ -1455,6 +1455,16 @@ ebr_ev_trigger(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_DATATYPE_MISMATCH),
 				 errmsg("function %s does not return trigger", tg->tgargs[0])));
+	/*
+	 * It is called below with the row and the relation of the view, which a function written in C
+	 * does not expect for a BEFORE or AFTER row event.  The check made when the trigger is created
+	 * is repeated here for a wrapper attached by hand and for a function replaced since.
+	 */
+	if (!ebr_ev_trigger_function_ok(fn))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("function %s is written in C and cannot be used for a row trigger on an editioning view",
+						tg->tgargs[0])));
 	/* Registered wrappers were authorized when their trigger was created;
 	 * keep native trigger semantics if EXECUTE is revoked later.  A wrapper
 	 * attached directly to a table has no such registration and must fail

@@ -6,7 +6,10 @@
 
 #include <stdarg.h>
 
+#include "access/htup_details.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_language.h"
+#include "catalog/pg_proc.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_type.h"
 #include "access/xact.h"
@@ -22,6 +25,7 @@
 #include "utils/guc.h"
 #include "utils/hsearch.h"
 #include "utils/lsyscache.h"
+#include "utils/syscache.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
 
@@ -1166,6 +1170,29 @@ char *
 ebr_render_function(Oid function)
 {
 	return call_text(pg_get_functiondef, function);
+}
+
+/*
+ * Can this function be called for a row trigger on an editioning view?
+ *
+ * ebr._ev_trigger() calls it with the row and the relation of the view, for a BEFORE or AFTER row
+ * event.  The trigger manager never does that: for these events the relation is a table and the
+ * tuple slots are set.  A procedural language only reads the tuples and the row type, but a
+ * function written in C is free to rely on the rest, as unique_key_recheck() does when it reads
+ * the tuple slot and then fetches the row from the relation.  Functions written in C, the built-in
+ * ones included, are therefore refused.
+ */
+bool
+ebr_ev_trigger_function_ok(Oid function)
+{
+	HeapTuple	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(function));
+	Oid			lang;
+
+	if (!HeapTupleIsValid(tp))
+		return false;
+	lang = ((Form_pg_proc) GETSTRUCT(tp))->prolang;
+	ReleaseSysCache(tp);
+	return lang != INTERNALlanguageId && lang != ClanguageId;
 }
 
 char *
