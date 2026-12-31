@@ -94,4 +94,45 @@ SELECT ebr_test.eq((SELECT string_agg(tgname, ',' ORDER BY tgname) FROM pg_trigg
 SELECT ebr_test.eq((SELECT count(*) FROM ebr.trigger_version WHERE edition_name = 'v2')::int, 0, 'v2 registry rows gone');
 DROP TABLE t06;
 SELECT ebr_test.eq((SELECT count(*) FROM ebr.trigger_version WHERE table_name = 't06')::int, 0, 'table drop cleans the registry');
+
+-- The keywords of the trigger definition can also appear in a name, in a constant or in the WHEN
+-- condition.  The definition of a version is cut at the keywords themselves, nowhere else.
+CALL ebr.set_edition('ora$base');
+CREATE TABLE "t FOR EACH ROW" (id int, note text);
+CREATE FUNCTION tf_kw() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.note := NEW.note || ' fired'; RETURN NEW; END $$;
+CREATE TRIGGER kw BEFORE INSERT ON "t FOR EACH ROW" FOR EACH ROW
+  WHEN (NEW.note <> ' EXECUTE FUNCTION ' AND NEW.note <> ' WHEN (')
+  EXECUTE FUNCTION tf_kw(' FOR EACH ', ' WHEN (x) EXECUTE FUNCTION ');
+SELECT regexp_replace(pg_get_triggerdef(oid), 'fires\(\d+\)', 'fires(N)', 'g') AS def FROM pg_trigger WHERE tgrelid = 'hr."t FOR EACH ROW"'::regclass;
+INSERT INTO "t FOR EACH ROW" VALUES (1, 'a'), (2, ' EXECUTE FUNCTION '), (3, ' WHEN (');
+SELECT ebr_test.eq((SELECT string_agg(note, '|' ORDER BY id) FROM "t FOR EACH ROW"), 'a fired| EXECUTE FUNCTION | WHEN (',
+  'WHEN condition with the keywords in its constants is kept');
+-- A constant right after WHEN ( that holds a quote and the keyword: the rest of the constant was
+-- run as a second statement.
+CREATE TYPE public.kw_e AS ENUM ('t'' EXECUTE FUNCTION hr.tf_kw(); CREATE TABLE public.kwm() --');
+CREATE FUNCTION public.kw_e2b(public.kw_e) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT true';
+CREATE CAST (public.kw_e AS boolean) WITH FUNCTION public.kw_e2b(public.kw_e) AS IMPLICIT;
+CREATE TRIGGER kw2 BEFORE INSERT ON "t FOR EACH ROW" FOR EACH ROW
+  WHEN ('t'' EXECUTE FUNCTION hr.tf_kw(); CREATE TABLE public.kwm() --'::public.kw_e)
+  EXECUTE FUNCTION tf_kw();
+SELECT ebr_test.eq(to_regclass('public.kwm')::text, NULL, 'nothing from the WHEN condition is run as a statement');
+SELECT regexp_replace(pg_get_triggerdef(oid), 'fires\(\d+\)', 'fires(N)', 'g') AS def FROM pg_trigger WHERE tgrelid = 'hr."t FOR EACH ROW"'::regclass AND tgname LIKE 'kw2%';
+-- the same when the version is copied into a child edition
+CALL ebr.create_edition('v2');
+CALL ebr.set_edition('v2');
+ALTER TABLE "t FOR EACH ROW" DISABLE TRIGGER kw2;
+ALTER TABLE "t FOR EACH ROW" DISABLE TRIGGER kw;
+ALTER TABLE "t FOR EACH ROW" ENABLE TRIGGER kw;
+SELECT tgenabled, regexp_replace(pg_get_triggerdef(oid), 'fires\(\d+\)', 'fires(N)', 'g') AS def FROM pg_trigger WHERE tgrelid = 'hr."t FOR EACH ROW"'::regclass ORDER BY tgname;
+SELECT ebr_test.eq(to_regclass('public.kwm')::text, NULL, 'nor when the version is copied');
+INSERT INTO "t FOR EACH ROW" VALUES (4, 'b');
+SELECT ebr_test.eq((SELECT note FROM "t FOR EACH ROW" WHERE id = 4), 'b fired', 'the copy fires once in the child edition');
+CALL ebr.set_edition('ora$base');
+INSERT INTO "t FOR EACH ROW" VALUES (5, 'c');
+SELECT ebr_test.eq((SELECT note FROM "t FOR EACH ROW" WHERE id = 5), 'c fired fired', 'both triggers still fire in the parent edition');
+CALL ebr.drop_edition('v2', cascade => true);
+DROP TABLE "t FOR EACH ROW";
+DROP CAST (public.kw_e AS boolean);
+DROP FUNCTION public.kw_e2b(public.kw_e);
+DROP TYPE public.kw_e;
 RESET search_path;
